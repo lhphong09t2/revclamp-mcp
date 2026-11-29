@@ -508,6 +508,7 @@ export function computePaginationScopeHash({
   countryCode = '',
   workplaceTypeFilter = 'ALL',
   departmentKeyword = '',
+  searchKeyword = '',
 } = {}) {
   const canonicalProvider = String(atsProvider ?? '').trim().toUpperCase();
   const canonicalSlug = String(companySlug ?? '').trim().toLowerCase();
@@ -515,12 +516,13 @@ export function computePaginationScopeHash({
   const canonicalCountry = String(countryCode ?? '').trim().toUpperCase();
   const canonicalWorkplace = String(workplaceTypeFilter ?? 'ALL').trim().toUpperCase();
   const canonicalDept = String(departmentKeyword ?? '').trim().toLowerCase();
+  const canonicalSearch = String(searchKeyword ?? '').trim().toLowerCase();
+  const scopeStr = canonicalSearch
+    ? `${canonicalProvider}|${canonicalSlug}|${canonicalSite}|${canonicalCountry}|${canonicalWorkplace}|${canonicalDept}|${canonicalSearch}`
+    : `${canonicalProvider}|${canonicalSlug}|${canonicalSite}|${canonicalCountry}|${canonicalWorkplace}|${canonicalDept}`;
   return crypto
     .createHash('sha256')
-    .update(
-      `${canonicalProvider}|${canonicalSlug}|${canonicalSite}|${canonicalCountry}|${canonicalWorkplace}|${canonicalDept}`,
-      'utf8'
-    )
+    .update(scopeStr, 'utf8')
     .digest('hex')
     .slice(0, 12);
 }
@@ -1679,7 +1681,7 @@ export async function executeAtsJsonRequest(url, options = {}) {
             }
             throw new Error(reasonStr || 'DNS resolution failed');
           }
-          pinnedAddress = dnsCheck.addresses?.[0] || null;
+          pinnedAddress = dnsCheck.addresses || null;
         }
 
         const response = hasCustomFetch
@@ -1697,6 +1699,7 @@ export async function executeAtsJsonRequest(url, options = {}) {
               agent: createEphemeralHttpsAgent(attemptTimeoutMs, pinnedAddress),
               signal: controller.signal,
               timeoutMs: attemptTimeoutMs,
+              maxDecompressBytes: MAX_ATS_RESPONSE_BYTES,
             });
 
         lastStatusCode = Number(response?.status || 0);
@@ -3299,10 +3302,35 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
     };
   }
 
-  const departmentKeyword = String(
-    options.departmentKeyword ?? options.searchKeyword ?? ''
-  ).trim();
-  if (departmentKeyword.length > 128) {
+  for (const kwField of ['departmentKeyword', 'searchKeyword']) {
+    if (
+      options[kwField] !== undefined &&
+      options[kwField] !== null &&
+      typeof options[kwField] !== 'string'
+    ) {
+      return {
+        ok: false,
+        status: 'INVALID_INPUT',
+        board: null,
+        boardTarget: null,
+        jobs: [],
+        pagesFetched: 0,
+        httpAttempts: 0,
+        rpcAttempts: 0,
+        nextPageToken: null,
+        paginationStatus: 'INVALID_INPUT',
+        paginationIncompleteReason: null,
+        cursorResumeContext: null,
+        billableCount: 0,
+        reason: `Parameter ${kwField} must be a string`,
+      };
+    }
+  }
+
+  const departmentKeyword = String(options.departmentKeyword ?? '').trim();
+  const searchKeyword = String(options.searchKeyword ?? '').trim();
+  if (departmentKeyword.length > 128 || searchKeyword.length > 128) {
+    const offending = departmentKeyword.length > 128 ? 'departmentKeyword' : 'searchKeyword';
     return {
       ok: false,
       status: 'INVALID_INPUT',
@@ -3317,11 +3345,12 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
       paginationIncompleteReason: null,
       cursorResumeContext: null,
       billableCount: 0,
-      reason: 'Parameter departmentKeyword exceeds maximum length of 128 characters',
+      reason: `Parameter ${offending} exceeds maximum length of 128 characters`,
     };
   }
   if (
     containsLiveSecretToken(departmentKeyword) ||
+    containsLiveSecretToken(searchKeyword) ||
     containsLiveSecretToken(String(options.query ?? options.company ?? ''))
   ) {
     return {
@@ -3339,7 +3368,7 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
       cursorResumeContext: null,
       billableCount: 0,
       reason:
-        'Outbound live secret guard: query or departmentKeyword contains a sensitive credential or API token pattern',
+        'Outbound live secret guard: query, searchKeyword, or departmentKeyword contains a sensitive credential or API token pattern',
     };
   }
 
@@ -3423,6 +3452,7 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
     countryCode,
     workplaceTypeFilter,
     departmentKeyword,
+    searchKeyword,
   });
 
   const cursorCheck = decodePaginationCursor(options.pageToken, scopeHash);
@@ -3464,13 +3494,28 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
     if (workplaceTypeFilter !== 'ALL' && job.workplaceType !== workplaceTypeFilter) {
       return false;
     }
-    if (departmentKeyword) {
-      const kw = departmentKeyword.toLowerCase();
+    if (departmentKeyword || searchKeyword) {
       const techStr = Array.isArray(job.techStackKeywords) ? job.techStackKeywords.join(' ') : '';
       const excerptStr = job.untrustedJobContent?.plainTextExcerpt || '';
       const hay = `${job.title || ''} ${job.department || ''} ${job.locationRaw || ''} ${techStr} ${excerptStr}`.toLowerCase();
-      if (!hay.includes(kw)) {
-        return false;
+      if (departmentKeyword && searchKeyword) {
+        const deptSurface = job.department
+          ? String(job.department).toLowerCase()
+          : `${job.title || ''} ${job.department || ''}`.toLowerCase();
+        if (!deptSurface.includes(departmentKeyword.toLowerCase())) {
+          return false;
+        }
+        if (!hay.includes(searchKeyword.toLowerCase())) {
+          return false;
+        }
+      } else if (departmentKeyword) {
+        if (!hay.includes(departmentKeyword.toLowerCase())) {
+          return false;
+        }
+      } else if (searchKeyword) {
+        if (!hay.includes(searchKeyword.toLowerCase())) {
+          return false;
+        }
       }
     }
     return true;
@@ -3478,7 +3523,7 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
 
   // Paginated providers (WORKDAY, SMARTRECRUITERS, LEVER) vs single-snapshot providers (GREENHOUSE, ASHBY)
   const hasActiveClientFilters = Boolean(
-    countryCode || workplaceTypeFilter !== 'ALL' || departmentKeyword
+    countryCode || workplaceTypeFilter !== 'ALL' || departmentKeyword || searchKeyword
   );
   const isPagedProvider =
     atsProvider === 'WORKDAY' || atsProvider === 'SMARTRECRUITERS' || atsProvider === 'LEVER';
@@ -3574,7 +3619,7 @@ export async function fetchUnifiedAtsJobPostings(options = {}) {
         appliedFacets: {},
         limit: 20,
         offset: currentPageOffset,
-        searchText: departmentKeyword || '',
+        searchText: [departmentKeyword, searchKeyword].filter(Boolean).join(' '),
       };
     }
 

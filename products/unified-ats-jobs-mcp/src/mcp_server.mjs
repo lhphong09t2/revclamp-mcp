@@ -14,6 +14,7 @@
  */
 
 import fs from 'node:fs';
+import { containsLiveSecretToken } from './egress_guard.mjs';
 import {
   resolveAtsBoardTarget,
   getAtsJobPostingDetail,
@@ -122,6 +123,14 @@ export const MCP_TOOLS_MANIFEST = Object.freeze([
           description:
             'Optional explicit ATS provider override (AUTO, GREENHOUSE, WORKDAY, ASHBY, LEVER, SMARTRECRUITERS).',
         },
+        atsProvider: {
+          title: 'ATS Provider Override (Alias)',
+          type: 'string',
+          enum: ['AUTO', ...SUPPORTED_ATS_PROVIDERS],
+          deprecated: true,
+          description:
+            'Alias for provider (AUTO, GREENHOUSE, WORKDAY, ASHBY, LEVER, SMARTRECRUITERS).',
+        },
         companySlug: {
           title: 'Explicit Company Slug (Optional)',
           type: 'string',
@@ -166,6 +175,13 @@ export const MCP_TOOLS_MANIFEST = Object.freeze([
           enum: ['ANY', 'REMOTE', 'HYBRID', 'ONSITE'],
           default: 'ANY',
           description: 'Optional workplace classification filter.',
+        },
+        workplaceTypeFilter: {
+          title: 'Workplace Type Filter (Alias)',
+          type: 'string',
+          enum: ['ANY', 'ALL', 'REMOTE', 'HYBRID', 'ONSITE'],
+          deprecated: true,
+          description: 'Alias for workplaceType (ANY, ALL, REMOTE, HYBRID, ONSITE).',
         },
         departmentKeyword: {
           title: 'Department Filter (Optional)',
@@ -273,6 +289,13 @@ export const MCP_TOOLS_MANIFEST = Object.freeze([
           default: 'AUTO',
           description: 'Optional explicit ATS provider hint.',
         },
+        atsProvider: {
+          title: 'ATS Provider Override (Alias)',
+          type: 'string',
+          enum: ['AUTO', ...SUPPORTED_ATS_PROVIDERS],
+          deprecated: true,
+          description: 'Alias for provider.',
+        },
         companySlug: {
           title: 'Explicit Company Slug (Optional)',
           type: 'string',
@@ -324,6 +347,13 @@ export const MCP_TOOLS_MANIFEST = Object.freeze([
           description:
             'Canonical jobId (PROVIDER:companySlug:rawJobId) or raw job identifier when paired with query/provider.',
         },
+        upstreamJobId: {
+          title: 'Raw Upstream Job ID (Alias)',
+          type: 'string',
+          maxLength: 256,
+          deprecated: true,
+          description: 'Alias for jobId when paired with provider and companySlug.',
+        },
         query: {
           title: 'Company Slug or Career URL (Optional)',
           type: 'string',
@@ -361,6 +391,13 @@ export const MCP_TOOLS_MANIFEST = Object.freeze([
           enum: ['AUTO', ...SUPPORTED_ATS_PROVIDERS],
           default: 'AUTO',
           description: 'Optional ATS provider override.',
+        },
+        atsProvider: {
+          title: 'ATS Provider (Alias)',
+          type: 'string',
+          enum: ['AUTO', ...SUPPORTED_ATS_PROVIDERS],
+          deprecated: true,
+          description: 'Alias for provider.',
         },
         companySlug: {
           title: 'Company Slug (Optional)',
@@ -743,14 +780,14 @@ function validateJsonRpcRequestId(rawId) {
     if (
       /[\u0000-\u001F\u007F]/.test(rawId) ||
       Buffer.byteLength(rawId, 'utf8') > MCP_MAX_REQ_ID_BYTES ||
-      Buffer.byteLength(JSON.stringify(rawId), 'utf8') > MCP_MAX_REQ_ID_BYTES + 2
+      Buffer.byteLength(JSON.stringify(rawId), 'utf8') > MCP_MAX_REQ_ID_BYTES
     ) {
       return { valid: false, id: null };
     }
     return { valid: true, id: rawId };
   }
   if (typeof rawId === 'number' && Number.isFinite(rawId)) {
-    const strLen = Buffer.byteLength(String(rawId), 'utf8');
+    const strLen = Buffer.byteLength(JSON.stringify(rawId), 'utf8');
     if (strLen > MCP_MAX_REQ_ID_BYTES) {
       return { valid: false, id: null };
     }
@@ -844,9 +881,28 @@ export function validateMcpToolArguments(toolName, rawArgs) {
     }
   }
 
+  if (containsLiveSecretToken(JSON.stringify(args))) {
+    return {
+      ok: false,
+      message: 'Arguments rejected by Zero-Trust live secret guard',
+    };
+  }
+
   for (const aliasKey of ['company', 'domain', 'url', 'cursor']) {
     if (args[aliasKey] !== undefined && typeof args[aliasKey] !== 'string') {
       return { ok: false, message: `Invalid ${aliasKey}: expected a string` };
+    }
+  }
+  for (const optStrKey of [
+    'provider',
+    'atsProvider',
+    'workplaceTypeFilter',
+    'upstreamJobId',
+    'searchKeyword',
+    'departmentKeyword',
+  ]) {
+    if (args[optStrKey] !== undefined && args[optStrKey] !== null && typeof args[optStrKey] !== 'string') {
+      return { ok: false, message: `Invalid ${optStrKey}: expected a string` };
     }
   }
   const aliasRes = normalizeTalentPulseInputAliases(args);
@@ -859,13 +915,15 @@ export function validateMcpToolArguments(toolName, rawArgs) {
   }
   Object.assign(args, aliasRes.args);
 
-  if (args.provider !== undefined && args.provider !== null && args.provider !== '') {
-    const normProv = String(args.provider).trim().toUpperCase();
-    if (normProv !== 'AUTO' && !SUPPORTED_ATS_PROVIDERS.includes(normProv)) {
-      return {
-        ok: false,
-        message: `Invalid provider: expected AUTO, GREENHOUSE, WORKDAY, ASHBY, LEVER, or SMARTRECRUITERS`,
-      };
+  for (const provField of ['provider', 'atsProvider']) {
+    if (args[provField] !== undefined && args[provField] !== null && args[provField] !== '') {
+      const normProv = String(args[provField]).trim().toUpperCase();
+      if (normProv !== 'AUTO' && !SUPPORTED_ATS_PROVIDERS.includes(normProv)) {
+        return {
+          ok: false,
+          message: `Invalid ${provField}: expected AUTO, GREENHOUSE, WORKDAY, ASHBY, LEVER, or SMARTRECRUITERS`,
+        };
+      }
     }
   }
 
@@ -907,7 +965,12 @@ export function validateMcpToolArguments(toolName, rawArgs) {
         message: 'Missing or invalid required parameter: jobId (non-empty string)',
       };
     }
-    const trimmedId = typeof args.jobId === 'string' ? args.jobId.trim() : '';
+    const trimmedId =
+      typeof args.jobId === 'string' && args.jobId.trim()
+        ? args.jobId.trim()
+        : typeof args.upstreamJobId === 'string'
+          ? args.upstreamJobId.trim()
+          : '';
     const trimmedExtPath = typeof args.externalPath === 'string' ? args.externalPath.trim() : '';
     const hasDirectJobUrl = [args.careerUrl, args.url, args.query].some(
       (v) => typeof v === 'string' && /^https?:\/\//i.test(v.trim())
@@ -982,43 +1045,52 @@ export function validateMcpToolArguments(toolName, rawArgs) {
     };
   }
 
-  if (args.workplaceType !== undefined && args.workplaceType !== null && args.workplaceType !== '') {
-    if (
-      typeof args.workplaceType !== 'string' ||
-      !['ANY', 'ALL', 'REMOTE', 'HYBRID', 'ONSITE'].includes(args.workplaceType.trim().toUpperCase())
-    ) {
+  for (const wpField of ['workplaceType', 'workplaceTypeFilter']) {
+    if (args[wpField] !== undefined && args[wpField] !== null && args[wpField] !== '') {
+      if (
+        typeof args[wpField] !== 'string' ||
+        !['ANY', 'ALL', 'REMOTE', 'HYBRID', 'ONSITE'].includes(args[wpField].trim().toUpperCase())
+      ) {
+        return {
+          ok: false,
+          message: `Invalid ${wpField}: expected ANY, REMOTE, HYBRID, or ONSITE`,
+        };
+      }
+    }
+  }
+
+  for (const kwField of ['searchKeyword', 'departmentKeyword']) {
+    if (typeof args[kwField] === 'string' && args[kwField].trim().length > 128) {
       return {
         ok: false,
-        message: 'Invalid workplaceType: expected ANY, REMOTE, HYBRID, or ONSITE',
+        message: `Invalid ${kwField}: exceeds maximum length of 128 characters`,
       };
     }
   }
 
-  if (args.limit !== undefined) {
-    const check = validateBoundedIntegerParam(
-      args.limit,
-      'limit',
-      1,
-      MCP_MAX_ITEMS_LIMIT,
-      10,
-      false
-    );
-    if (!check.ok) {
-      return { ok: false, message: check.reason };
-    }
-  }
-
-  if (args.maxResults !== undefined) {
-    const check = validateBoundedIntegerParam(
-      args.maxResults,
-      'maxResults',
-      1,
-      MCP_MAX_ITEMS_LIMIT,
-      10,
-      false
-    );
-    if (!check.ok) {
-      return { ok: false, message: check.reason };
+  for (const limitKey of ['limit', 'maxResults', 'max_results']) {
+    if (
+      rawArgs &&
+      Object.prototype.hasOwnProperty.call(rawArgs, limitKey) &&
+      rawArgs[limitKey] !== undefined
+    ) {
+      if (rawArgs[limitKey] === null) {
+        return {
+          ok: false,
+          message: `Parameter '${limitKey}' must be an integer in [1, ${MCP_MAX_ITEMS_LIMIT}] (got null)`,
+        };
+      }
+      const check = validateBoundedIntegerParam(
+        rawArgs[limitKey],
+        limitKey,
+        1,
+        MCP_MAX_ITEMS_LIMIT,
+        10,
+        false
+      );
+      if (!check.ok) {
+        return { ok: false, message: check.reason };
+      }
     }
   }
 
@@ -1177,9 +1249,11 @@ export async function handleMcpJsonRpcRequest(request, options = {}) {
       if (rawToolName === 'get_ats_job_posting_detail') {
         const res = await getAtsJobPostingDetail({
           jobId: args.jobId,
+          upstreamJobId: args.upstreamJobId,
           externalPath: args.externalPath,
           query: args.query,
-          provider: args.provider,
+          provider: args.provider ?? args.atsProvider,
+          atsProvider: args.atsProvider,
           companySlug: args.companySlug,
           careerUrl: args.careerUrl,
           workdayTenant: args.workdayTenant,
@@ -1221,7 +1295,8 @@ export async function handleMcpJsonRpcRequest(request, options = {}) {
       if (rawToolName === 'resolve_company_ats_board') {
         const res = await resolveAtsBoardTarget({
           query: args.query,
-          provider: args.provider,
+          provider: args.provider ?? args.atsProvider,
+          atsProvider: args.atsProvider,
           companySlug: args.companySlug,
           careerUrl: args.careerUrl,
           workdayTenant: args.workdayTenant,
@@ -1279,6 +1354,7 @@ export async function handleMcpJsonRpcRequest(request, options = {}) {
           departmentKeyword: args.departmentKeyword,
           maxResults: clampedLimit,
           pageToken: args.pageToken,
+          maxRunDurationMs: options.deadlineMs,
           timeoutMs: options.timeoutMs,
           maxRetries: options.maxRetries,
         },
