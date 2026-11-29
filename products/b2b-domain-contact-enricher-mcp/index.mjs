@@ -5,7 +5,6 @@
  */
 
 import fs from 'node:fs';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_DOH_HOSTS,
@@ -20,6 +19,7 @@ import {
   sliceUtf8Safe,
   truncateUtf8Safe,
   createEphemeralHttpsAgent,
+  executePinnedHttpsRequest,
 } from './src/egress_guard.mjs';
 
 import {
@@ -63,6 +63,7 @@ import {
   computeChunkIdempotencyKey,
   computeRunEconomicsTelemetry,
   createApifyPlatformHooks,
+  resolveSafeApifyApiBaseUrl,
   resolveMaxBillableDomainsForBudget,
   loadApifyActorInput,
   runDomainContactEnricherActor,
@@ -85,8 +86,12 @@ import {
   PLAYGROUND_CSP_HEADER,
   MAX_PLAYGROUND_BODY_BYTES,
   PLAYGROUND_REQUEST_TIMEOUT_MS,
+  PLAYGROUND_HEADERS_TIMEOUT_MS,
+  MAX_INFLIGHT,
   createContactPulsePreviewServer,
 } from './src/web_preview_server.mjs';
+
+export const MAX_STDIO_LINE_BYTES = 262144;
 
 export {
   ALLOWED_DOH_HOSTS,
@@ -101,6 +106,7 @@ export {
   sliceUtf8Safe,
   truncateUtf8Safe,
   createEphemeralHttpsAgent,
+  executePinnedHttpsRequest,
   SUPPORTED_CONTACT_ROLES,
   SUPPORTED_EMAIL_GATEWAYS,
   PROFILE_ID_RE,
@@ -138,6 +144,7 @@ export {
   computeChunkIdempotencyKey,
   computeRunEconomicsTelemetry,
   createApifyPlatformHooks,
+  resolveSafeApifyApiBaseUrl,
   resolveMaxBillableDomainsForBudget,
   loadApifyActorInput,
   runDomainContactEnricherActor,
@@ -154,6 +161,8 @@ export {
   PLAYGROUND_CSP_HEADER,
   MAX_PLAYGROUND_BODY_BYTES,
   PLAYGROUND_REQUEST_TIMEOUT_MS,
+  PLAYGROUND_HEADERS_TIMEOUT_MS,
+  MAX_INFLIGHT,
   createContactPulsePreviewServer,
 };
 
@@ -244,13 +253,15 @@ export async function runCli(argv = process.argv.slice(2), options = {}) {
   }
 
   if (args.includes('--playground') || args.includes('--web-preview')) {
-    const rawPort = process.env.PORT;
-    if (rawPort !== undefined && String(rawPort).trim() !== '') {
-      const parsedPort = Number(String(rawPort).trim());
-      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+    const rawPort = options.port !== undefined ? options.port : process.env.PORT;
+    if (rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== '') {
+      const portStr = String(rawPort).trim();
+      const parsedPort = /^\d+$/.test(portStr) ? Number(portStr) : NaN;
+      if (typeof rawPort === 'boolean' || !Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
         const errOut = {
           ok: false,
           status: 'INVALID_PORT',
+          errorCode: 'INVALID_PORT',
           reason: `INVALID_PORT: Preview server port must be an integer between 0 and 65535 (got ${JSON.stringify(rawPort)})`,
         };
         writeStdout(`${JSON.stringify(errOut, null, 2)}\n`);
@@ -259,40 +270,45 @@ export async function runCli(argv = process.argv.slice(2), options = {}) {
       }
     }
     const srv = await createContactPulsePreviewServer({
-      port: rawPort !== undefined && String(rawPort).trim() !== '' ? Number(String(rawPort).trim()) : 4412,
+      port:
+        rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== ''
+          ? Number(String(rawPort).trim())
+          : 4412,
     });
     writeStdout(`RevClamp ContactPulse Web Playground listening on ${srv.url}\n`);
     return srv;
   }
 
   if (args.includes('--mcp-stdio') || args.includes('--stdio')) {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      terminal: false,
-    });
-    for await (const line of rl) {
-      const trimmed = line.trim();
+    const stdinStream = options.stdin || process.stdin;
+    const maxLineBytes =
+      Number.isInteger(options.maxStdioLineBytes) && options.maxStdioLineBytes > 0
+        ? options.maxStdioLineBytes
+        : MAX_STDIO_LINE_BYTES;
+
+    const handleLineBuffer = async (lineBuf) => {
+      const trimmed = lineBuf.toString('utf8').trim();
       if (!trimmed) {
-        continue;
+        return;
       }
       let parsedReq;
       try {
         parsedReq = JSON.parse(trimmed);
       } catch {
-        process.stdout.write(
+        writeStdout(
           `${JSON.stringify({
             jsonrpc: '2.0',
             id: null,
             error: { code: -32700, message: 'Parse error' },
           })}\n`
         );
-        continue;
+        return;
       }
 
       try {
-        const res = await handleMcpJsonRpcRequest(parsedReq);
+        const res = await handleMcpJsonRpcRequest(parsedReq, options);
         if (res !== null && res !== undefined) {
-          process.stdout.write(`${JSON.stringify(res)}\n`);
+          writeStdout(`${JSON.stringify(res)}\n`);
         }
       } catch (err) {
         const hasId =
@@ -302,18 +318,85 @@ export async function runCli(argv = process.argv.slice(2), options = {}) {
           Object.prototype.hasOwnProperty.call(parsedReq, 'id') &&
           parsedReq.id !== undefined;
         if (hasId) {
-          process.stdout.write(
+          const validEchoId =
+            typeof parsedReq.id === 'string' ||
+            (typeof parsedReq.id === 'number' && Number.isFinite(parsedReq.id))
+              ? parsedReq.id
+              : null;
+          writeStdout(
             `${JSON.stringify({
               jsonrpc: '2.0',
-              id:
-                typeof parsedReq.id === 'string' || typeof parsedReq.id === 'number'
-                  ? parsedReq.id
-                  : null,
+              id: validEchoId,
               error: { code: -32603, message: `Internal error: ${err?.message || String(err)}` },
             })}\n`
           );
         }
       }
+    };
+
+    let lineChunks = [];
+    let lineBytes = 0;
+    let discardingOversizedLine = false;
+
+    for await (const rawChunk of stdinStream) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk), 'utf8');
+      let offset = 0;
+      while (offset < buf.length) {
+        const nlIdx = buf.indexOf(0x0a, offset);
+        const sliceEnd = nlIdx === -1 ? buf.length : nlIdx;
+        const segment = buf.subarray(offset, sliceEnd);
+
+        if (!discardingOversizedLine) {
+          if (lineBytes + segment.length > maxLineBytes) {
+            discardingOversizedLine = true;
+            lineChunks = [];
+            lineBytes = 0;
+          } else if (segment.length > 0) {
+            lineChunks.push(segment);
+            lineBytes += segment.length;
+          }
+        }
+
+        if (nlIdx === -1) {
+          break;
+        }
+
+        offset = nlIdx + 1;
+        if (discardingOversizedLine) {
+          discardingOversizedLine = false;
+          writeStdout(
+            `${JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: stdio frame exceeds ${maxLineBytes} byte limit`,
+              },
+            })}\n`
+          );
+        } else {
+          const fullLine = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, lineBytes);
+          lineChunks = [];
+          lineBytes = 0;
+          await handleLineBuffer(fullLine);
+        }
+      }
+    }
+
+    if (discardingOversizedLine) {
+      writeStdout(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message: `Invalid Request: stdio frame exceeds ${maxLineBytes} byte limit`,
+          },
+        })}\n`
+      );
+    } else if (lineBytes > 0) {
+      const fullLine = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, lineBytes);
+      await handleLineBuffer(fullLine);
     }
     return null;
   }

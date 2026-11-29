@@ -166,20 +166,97 @@ export function computeRunEconomicsTelemetry({
   };
 }
 
-function resolveSafeApifyApiBaseUrl(rawApiBaseUrl, fallbackPublicBaseUrl = undefined) {
+const ALLOWED_APIFY_API_HOST = 'api.apify.com';
+const MAX_APIFY_API_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedApifyText(res, maxBytes = MAX_APIFY_API_RESPONSE_BYTES) {
+  if (!res) return '';
+  const cl =
+    typeof res.headers?.get === 'function' ? Number(res.headers.get('content-length')) : NaN;
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        total += buf.length;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release error
+      }
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+  if (typeof res.text === 'function') {
+    const raw = await res.text();
+    if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+      throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+    }
+    return raw;
+  }
+  if (typeof res.json === 'function') {
+    const obj = await res.json();
+    const str = JSON.stringify(obj);
+    if (Buffer.byteLength(str, 'utf8') > maxBytes) {
+      throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+    }
+    return str;
+  }
+  return '';
+}
+
+async function readBoundedApifyJson(res, maxBytes = MAX_APIFY_API_RESPONSE_BYTES) {
+  if (res && !res.body && typeof res.text !== 'function' && typeof res.json === 'function') {
+    return res.json();
+  }
+  const text = await readBoundedApifyText(res, maxBytes);
+  return text && text.trim() ? JSON.parse(text) : null;
+}
+
+export function resolveSafeApifyApiBaseUrl(rawApiBaseUrl, fallbackPublicBaseUrl = undefined) {
+  const isAllowedApifyBase = (urlCandidate) => {
+    const check = verifyEgressUrlSsrfSafe(urlCandidate);
+    if (!check.safe) {
+      return { ok: false, reason: check.reason };
+    }
+    if (check.hostname !== ALLOWED_APIFY_API_HOST) {
+      return {
+        ok: false,
+        reason: `Host '${check.hostname}' is not in Apify API host allowlist (${ALLOWED_APIFY_API_HOST})`,
+      };
+    }
+    return { ok: true, url: urlCandidate };
+  };
+
   const candidate = String(rawApiBaseUrl || fallbackPublicBaseUrl || 'https://api.apify.com')
     .trim()
     .replace(/\/+$/, '');
-  const ssrf = verifyEgressUrlSsrfSafe(candidate);
-  if (!ssrf.safe) {
-    if (fallbackPublicBaseUrl) {
-      const publicCandidate = String(fallbackPublicBaseUrl).trim().replace(/\/+$/, '');
-      const publicSsrf = verifyEgressUrlSsrfSafe(publicCandidate);
-      if (publicSsrf.safe) return publicCandidate;
-    }
-    throw new Error(`Invalid or unsafe APIFY_API_BASE_URL '${candidate}': ${ssrf.reason}`);
+  const primary = isAllowedApifyBase(candidate);
+  if (primary.ok) {
+    return primary.url;
   }
-  return candidate;
+  if (fallbackPublicBaseUrl) {
+    const publicCandidate = String(fallbackPublicBaseUrl).trim().replace(/\/+$/, '');
+    const fallback = isAllowedApifyBase(publicCandidate);
+    if (fallback.ok) {
+      return fallback.url;
+    }
+  }
+  throw new Error(`Invalid or unsafe APIFY_API_BASE_URL '${candidate}': ${primary.reason}`);
 }
 
 export async function loadApifyActorInput(
@@ -295,6 +372,7 @@ export async function loadApifyActorInput(
     try {
       const res = await fetchImpl(url, {
         method: 'GET',
+        redirect: 'error',
         headers: {
           authorization: `Bearer ${token}`,
           accept: 'application/json',
@@ -302,7 +380,7 @@ export async function loadApifyActorInput(
         signal: controller.signal,
       });
       if (res.status === 200) {
-        const text = await res.text();
+        const text = await readBoundedApifyText(res);
         const parsed = text && text.trim() ? JSON.parse(text) : {};
         return applyAtHomeSchemaDefaults(parsed);
       }
@@ -432,6 +510,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
     try {
       const res = await fetchImpl(`${apiBase}/v2/users/me`, {
         method: 'GET',
+        redirect: 'error',
         headers: {
           authorization: `Bearer ${token}`,
           accept: 'application/json',
@@ -439,13 +518,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         signal: controller.signal,
       });
       if (res && res.status >= 200 && res.status < 300) {
-        let body = null;
-        if (typeof res.json === 'function') {
-          body = await res.json();
-        } else if (typeof res.text === 'function') {
-          const txt = await res.text();
-          body = txt && txt.trim() ? JSON.parse(txt) : null;
-        }
+        const body = await readBoundedApifyJson(res);
         const fetchedTier = String(
           body?.data?.plan?.tier ||
             body?.data?.userTier ||
@@ -521,6 +594,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
       try {
         const res = await fetchImpl(url, {
           method: 'PUT',
+          redirect: 'error',
           headers: {
             authorization: `Bearer ${token}`,
             'content-type': 'application/json; charset=utf-8',
@@ -571,6 +645,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
       try {
         const res = await fetchImpl(url, {
           method: 'GET',
+          redirect: 'error',
           headers: {
             authorization: `Bearer ${token}`,
             accept: 'application/json',
@@ -578,7 +653,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
           signal: controller.signal,
         });
         if (res.status === 200) {
-          return await res.json();
+          return await readBoundedApifyJson(res);
         }
       } catch {
         return null;
@@ -648,6 +723,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(url, {
             method: 'GET',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               accept: 'application/json',
@@ -655,13 +731,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
             signal: controller.signal,
           });
           if (res && res.status >= 200 && res.status < 300) {
-            const text = typeof res.text === 'function' ? await res.text() : '';
-            const parsed =
-              text && text.trim()
-                ? JSON.parse(text)
-                : typeof res.json === 'function'
-                  ? await res.json()
-                  : [];
+            const parsed = (await readBoundedApifyJson(res)) ?? [];
             const arr = Array.isArray(parsed)
               ? parsed
               : Array.isArray(parsed?.data?.items)
@@ -693,6 +763,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(url, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               'content-type': 'application/json; charset=utf-8',
@@ -797,6 +868,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(url, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               'content-type': 'application/json; charset=utf-8',
@@ -826,7 +898,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
           }
           let body = null;
           try {
-            body = await res.json();
+            body = await readBoundedApifyJson(res);
           } catch {
             body = null;
           }

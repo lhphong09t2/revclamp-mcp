@@ -2111,10 +2111,39 @@ export async function readResponseTextWithByteCap(res, maxBytes = MAX_HTTP_RESPO
  */
 export function requestPinnedHttpsViaNodeAgent(
   urlStr,
-  { agent, headers = {}, signal = null, timeoutMs = 3500 } = {}
+  {
+    agent,
+    headers = {},
+    signal = null,
+    timeoutMs = 3500,
+    maxBytes = 2 * 1024 * 1024,
+  } = {}
 ) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(urlStr);
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    let settled = false;
+    let onAbort = null;
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const failOnce = (err) => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        agent?.destroy?.();
+        reject(err);
+      }
+    };
+
     const req = https.request(
       {
         protocol: 'https:',
@@ -2128,8 +2157,14 @@ export function requestPinnedHttpsViaNodeAgent(
         timeout: timeoutMs,
       },
       (incomingRes) => {
+        if (settled) {
+          incomingRes.resume();
+          return;
+        }
+        settled = true;
         resolve({
           status: incomingRes.statusCode || 0,
+          complete: incomingRes.complete,
           headers: {
             get(name) {
               const val = incomingRes.headers[String(name || '').toLowerCase()];
@@ -2137,33 +2172,54 @@ export function requestPinnedHttpsViaNodeAgent(
             },
           },
           body: incomingRes,
-          async text() {
+          async text(capBytes = maxBytes) {
+            const safeCap = Math.max(1, Number(capBytes) || 2 * 1024 * 1024);
             const chunks = [];
-            for await (const chunk of incomingRes) {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            let total = 0;
+            try {
+              for await (const chunk of incomingRes) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                total += buf.length;
+                if (total > safeCap) {
+                  incomingRes.destroy();
+                  const err = new Error(`Response body exceeded ${safeCap} byte ceiling`);
+                  err.code = 'MAX_RESPONSE_BYTES_EXCEEDED';
+                  throw err;
+                }
+                chunks.push(buf);
+              }
+              if (incomingRes.complete === false) {
+                throw new Error('Prematurely closed or truncated upstream HTTP response');
+              }
+            } finally {
+              cleanup();
             }
-            return Buffer.concat(chunks).toString('utf8');
+            return Buffer.concat(chunks, total).toString('utf8');
           },
         });
       }
     );
+
+    req.on('error', failOnce);
+    req.on('timeout', () => {
+      const timeoutErr = Object.assign(new Error('Timeout'), { name: 'AbortError' });
+      req.destroy(timeoutErr);
+      failOnce(timeoutErr);
+    });
+
     if (signal) {
+      onAbort = () => {
+        const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        req.destroy(abortErr);
+        failOnce(abortErr);
+      };
       if (signal.aborted) {
-        req.destroy(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        onAbort();
         return;
       }
-      signal.addEventListener(
-        'abort',
-        () => {
-          req.destroy(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-        },
-        { once: true }
-      );
+      signal.addEventListener('abort', onAbort, { once: true });
     }
-    req.on('timeout', () => {
-      req.destroy(Object.assign(new Error('Timeout'), { name: 'AbortError' }));
-    });
-    req.on('error', (err) => reject(err));
+
     req.end();
   });
 }
@@ -2213,7 +2269,7 @@ export async function fetchHttpsTextBounded(
       if (postDnsBudgetMs <= 0) {
         return { ok: false, status: 0, reason: 'TIMEOUT', text: '' };
       }
-      pinnedAgent = createEphemeralHttpsAgent(postDnsBudgetMs, dnsCheck.addresses?.[0] || null);
+      pinnedAgent = createEphemeralHttpsAgent(postDnsBudgetMs, dnsCheck.addresses || null);
     }
     const httpBudgetMs = fetchDeadlineAtMs - Date.now();
     if (httpBudgetMs <= 0) {
@@ -2638,6 +2694,8 @@ export async function enrichSingleB2bDomain(rawDomain, options = {}) {
     dnsLookup = undefined,
     nowMs = Date.now(),
     deadlineAtMs = undefined,
+    deadlineMs = undefined,
+    timeoutMs = undefined,
     preferCurated = false,
   } = effectiveOptions;
 
@@ -2661,10 +2719,18 @@ export async function enrichSingleB2bDomain(rawDomain, options = {}) {
   const hasActiveRoleFilter = normalizedRoleList.length > 0;
   const curated = preferCurated === true ? CURATED_B2B_DOMAIN_DIRECTORY[domain] : null;
 
-  const numericDeadlineAtMs = Number(deadlineAtMs);
+  const numericDeadlineAtMs =
+    Number.isFinite(Number(deadlineAtMs)) && Number(deadlineAtMs) > 0
+      ? Number(deadlineAtMs)
+      : Number.isFinite(Number(deadlineMs)) && Number(deadlineMs) > 0
+        ? Date.now() + Number(deadlineMs)
+        : NaN;
+  const explicitTimeoutCap =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : Infinity;
   const getRemainingBudgetMs = (capMs) => {
-    if (!Number.isFinite(numericDeadlineAtMs) || numericDeadlineAtMs <= 0) return capMs;
-    return Math.min(capMs, Math.max(0, numericDeadlineAtMs - Date.now()));
+    const boundedCap = Math.min(capMs, explicitTimeoutCap);
+    if (!Number.isFinite(numericDeadlineAtMs) || numericDeadlineAtMs <= 0) return boundedCap;
+    return Math.min(boundedCap, Math.max(0, numericDeadlineAtMs - Date.now()));
   };
 
   if (!curated && (typeof dnsLookup === 'function' || fetchImpl === globalThis.fetch)) {
@@ -3087,6 +3153,9 @@ export async function resolveB2bDomainContactsBatch(input = {}, options = {}) {
       dnsLookup: options?.dnsLookup,
       nowMs: options?.nowMs || Date.now(),
       deadlineAtMs,
+      deadlineMs: options?.deadlineMs,
+      timeoutMs: options?.timeoutMs,
+      maxRetries: options?.maxRetries,
       preferCurated: options?.preferCurated === true || input?.useSampleFixtures === true,
       companyOnly: isCompanyOnly,
     });
@@ -3203,6 +3272,10 @@ export async function verifyEmailDeliverabilityPosture(input = {}, options = {})
     fetchImpl: options?.fetchImpl || globalThis.fetch,
     dnsLookup: options?.dnsLookup,
     nowMs: options?.nowMs || Date.now(),
+    deadlineAtMs: options?.deadlineAtMs,
+    deadlineMs: options?.deadlineMs,
+    timeoutMs: options?.timeoutMs,
+    maxRetries: options?.maxRetries,
     preferCurated: options?.preferCurated === true || input?.useSampleFixtures === true,
   });
   if (!enriched.ok) {

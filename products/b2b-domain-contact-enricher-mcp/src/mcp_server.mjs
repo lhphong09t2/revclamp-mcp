@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import {
   SUPPORTED_CONTACT_ROLES,
+  DEFAULT_RUN_DEADLINE_MS,
   validateBoundedIntegerParam,
   normalizeContactPulseInputAliases,
   resolveB2bDomainContactsBatch,
@@ -327,14 +328,55 @@ export const MCP_TOOLS_MANIFEST = Object.freeze([
   },
 ]);
 
+function pruneSecurityTxtObject(sec) {
+  if (!sec || typeof sec !== 'object') return sec;
+  const trimList = (arr, cap = 2, byteCap = 96) =>
+    Array.isArray(arr) ? arr.slice(0, cap).map((v) => sliceUtf8Safe(String(v ?? ''), byteCap)) : arr;
+  return {
+    ...sec,
+    ...(Array.isArray(sec.contacts) ? { contacts: trimList(sec.contacts, 2, 96) } : {}),
+    ...(Array.isArray(sec.encryptionUrls) ? { encryptionUrls: trimList(sec.encryptionUrls, 1, 96) } : {}),
+    ...(Array.isArray(sec.policyUrls) ? { policyUrls: trimList(sec.policyUrls, 1, 96) } : {}),
+    ...(Array.isArray(sec.acknowledgmentUrls)
+      ? { acknowledgmentUrls: trimList(sec.acknowledgmentUrls, 1, 96) }
+      : {}),
+    ...(Array.isArray(sec.hiringUrls) ? { hiringUrls: trimList(sec.hiringUrls, 1, 96) } : {}),
+    ...(Array.isArray(sec.canonicalUrls) ? { canonicalUrls: trimList(sec.canonicalUrls, 1, 96) } : {}),
+    ...(Array.isArray(sec.preferredLanguages)
+      ? { preferredLanguages: trimList(sec.preferredLanguages, 3, 24) }
+      : {}),
+  };
+}
+
+function pruneDnsPostureObject(dns) {
+  if (!dns || typeof dns !== 'object') return dns;
+  const trimList = (arr, cap = 3, byteCap = 80) =>
+    Array.isArray(arr) ? arr.slice(0, cap).map((v) => sliceUtf8Safe(String(v ?? ''), byteCap)) : arr;
+  return {
+    ...dns,
+    ...(Array.isArray(dns.mxHosts) ? { mxHosts: trimList(dns.mxHosts, 3, 80) } : {}),
+    ...(typeof dns.spfRecord === 'string' ? { spfRecord: sliceUtf8Safe(dns.spfRecord, 120) } : {}),
+    ...(typeof dns.dmarcRecord === 'string' ? { dmarcRecord: sliceUtf8Safe(dns.dmarcRecord, 120) } : {}),
+    ...(typeof dns.dmarcRua === 'string' ? { dmarcRua: sliceUtf8Safe(dns.dmarcRua, 96) } : {}),
+    ...(typeof dns.dmarcRuf === 'string' ? { dmarcRuf: sliceUtf8Safe(dns.dmarcRuf, 96) } : {}),
+    ...(Array.isArray(dns.dmarcEmails) ? { dmarcEmails: trimList(dns.dmarcEmails, 2, 80) } : {}),
+  };
+}
+
 export function truncateMcpResponseEnvelope(
   requestId,
   structuredPayload,
   maxBytes = MCP_MAX_ENVELOPE_BYTES
 ) {
-  const buildEnvelope = (payload) => {
+  const parsedMaxBytes =
+    maxBytes !== undefined && maxBytes !== null && Number.isFinite(Number(maxBytes))
+      ? Number(maxBytes)
+      : MCP_MAX_ENVELOPE_BYTES;
+  const safeMaxBytes = Math.min(32768, Math.max(2048, parsedMaxBytes));
+
+  const buildMeasuredEnvelope = (payload) => {
     const jsonText = JSON.stringify(payload);
-    return {
+    const env = {
       jsonrpc: '2.0',
       id: requestId,
       result: {
@@ -343,63 +385,183 @@ export function truncateMcpResponseEnvelope(
         isError: payload?.ok === false,
       },
     };
+    const serialized = JSON.stringify(env);
+    return { env, bytes: Buffer.byteLength(serialized, 'utf8') };
   };
 
-  const working = JSON.parse(JSON.stringify(structuredPayload));
+  const working = JSON.parse(JSON.stringify(structuredPayload ?? {}));
   const cursorResumeContext = working.cursorResumeContext || null;
   delete working.cursorResumeContext;
+  const originalItemCount = Array.isArray(working.items) ? working.items.length : 0;
+  const originalNextToken = working.pagination?.nextPageToken || null;
 
-  let env = buildEnvelope(working);
-  if (Buffer.byteLength(JSON.stringify(env), 'utf8') <= maxBytes) {
-    return env;
+  const tier0 = buildMeasuredEnvelope(working);
+  if (tier0.bytes <= safeMaxBytes) {
+    return tier0.env;
   }
 
-  // Tier 1: Pop tail items and rewind nextPageToken so zero items are lost
+  // Tier 1: Pop tail items down to >= 1 and rewind nextPageToken so zero items are lost
   if (Array.isArray(working.items) && working.items.length > 1) {
-    const originalItemCount = working.items.length;
-    const originalNextToken = working.pagination?.nextPageToken || null;
-    while (
-      working.items.length > 1 &&
-      Buffer.byteLength(JSON.stringify(buildEnvelope(working)), 'utf8') > maxBytes
-    ) {
+    while (working.items.length > 1) {
       working.items.pop();
-    }
-    if (working.items.length < originalItemCount) {
       working.truncatedForMcpByteCeiling = true;
+      working.truncationTier = 1;
       working.omittedItemCount = originalItemCount - working.items.length;
+      if (working.pagination && cursorResumeContext) {
+        working.pagination.nextPageToken = computeRewoundCursorForDeliveredPrefix(
+          cursorResumeContext,
+          working.items.length,
+          originalNextToken
+        );
+        working.pagination.nextCursor = working.pagination.nextPageToken;
+        working.pagination.hasMore = Boolean(working.pagination.nextPageToken);
+        working.pagination.paginationStatus = 'TRUNCATED_HAS_MORE_MID_PAGE';
+      }
+      working.reason = `Enriched and delivered ${working.items.length} B2B domain contact profile(s) (truncated to fit ${safeMaxBytes}-byte MCP envelope; resume via nextPageToken).`;
+      const cand = buildMeasuredEnvelope(working);
+      if (cand.bytes <= safeMaxBytes) {
+        return cand.env;
+      }
     }
-    if (working.pagination && cursorResumeContext) {
-      working.pagination.nextPageToken = computeRewoundCursorForDeliveredPrefix(
-        cursorResumeContext,
-        working.items.length,
-        originalNextToken
-      );
-      working.pagination.nextCursor = working.pagination.nextPageToken;
-      working.pagination.hasMore = Boolean(working.pagination.nextPageToken);
-      working.pagination.paginationStatus = 'TRUNCATED_HAS_MORE_MID_PAGE';
-    }
-    working.reason = `Enriched and delivered ${working.items.length} B2B domain contact profile(s) (truncated to fit 30000-byte MCP envelope; resume via nextPageToken).`;
   }
 
-  env = buildEnvelope(working);
-  if (Buffer.byteLength(JSON.stringify(env), 'utf8') <= maxBytes) {
-    return env;
-  }
-
-  // Tier 2: Prune oversized single-item contacts or UTF-8 safe string truncation on reason/text fallback
+  // Tier 2: Prune contacts, securityTxt URLs/contacts, dnsPosture long TXT records, and long string fields
   working.truncatedForMcpByteCeiling = true;
-  if (Array.isArray(working.items) && working.items.length === 1 && Array.isArray(working.items[0]?.contacts)) {
-    while (
-      working.items[0].contacts.length > 1 &&
-      Buffer.byteLength(JSON.stringify(buildEnvelope(working)), 'utf8') > maxBytes
-    ) {
-      working.items[0].contacts.pop();
-    }
+  working.truncationTier = 2;
+  if (Array.isArray(working.rejectedInputs) && working.rejectedInputs.length > 2) {
+    working.rejectedInputs = working.rejectedInputs.slice(0, 2);
+  }
+  if (working.securityTxt) {
+    working.securityTxt = pruneSecurityTxtObject(working.securityTxt);
+  }
+  if (working.dnsPosture) {
+    working.dnsPosture = pruneDnsPostureObject(working.dnsPosture);
+  }
+  if (typeof working.organizationName === 'string') {
+    working.organizationName = sliceUtf8Safe(working.organizationName, 80);
   }
   if (typeof working.reason === 'string') {
-    working.reason = sliceUtf8Safe(working.reason, 240);
+    working.reason = sliceUtf8Safe(working.reason, 160);
   }
-  return buildEnvelope(working);
+  if (Array.isArray(working.items) && working.items.length >= 1) {
+    const first = working.items[0];
+    if (first && typeof first === 'object') {
+      if (Array.isArray(first.contacts) && first.contacts.length > 1) {
+        first.contacts = first.contacts.slice(0, 1);
+      }
+      if (first.securityTxt) {
+        first.securityTxt = pruneSecurityTxtObject(first.securityTxt);
+      }
+      if (first.dnsPosture) {
+        first.dnsPosture = pruneDnsPostureObject(first.dnsPosture);
+      }
+      if (typeof first.organizationName === 'string') {
+        first.organizationName = sliceUtf8Safe(first.organizationName, 80);
+      }
+      if (typeof first.untrustedDomainExcerpt === 'string') {
+        first.untrustedDomainExcerpt = sliceUtf8Safe(first.untrustedDomainExcerpt, 120);
+      }
+      if (first.socialProfiles && typeof first.socialProfiles === 'object') {
+        first.socialProfiles = {};
+      }
+    }
+  }
+  const tier2 = buildMeasuredEnvelope(working);
+  if (tier2.bytes <= safeMaxBytes) {
+    return tier2.env;
+  }
+
+  // Tier 3: Compact scalar projection dropping nested dnsPosture/securityTxt/contacts objects
+  const buildCompactItem = (it) => ({
+    profileId: sliceUtf8Safe(String(it?.profileId || ''), 80),
+    domain: sliceUtf8Safe(String(it?.domain || ''), 80),
+    organizationName: sliceUtf8Safe(String(it?.organizationName || ''), 64),
+    emptyResult: Boolean(it?.emptyResult),
+    ...(it?.primaryEmail ? { primaryEmail: sliceUtf8Safe(String(it.primaryEmail), 96) } : {}),
+    ...(it?.primaryRole ? { primaryRole: it.primaryRole } : {}),
+    deliverabilityGrade: it?.deliverabilityGrade || 'F',
+    emailGatewayProvider: it?.emailGatewayProvider || 'NONE',
+    dmarcPolicy: it?.dmarcPolicy || 'MISSING',
+    spfAllMechanism: it?.spfAllMechanism || 'MISSING',
+    securityTxtStatus: it?.securityTxtStatus || 'MISSING',
+  });
+
+  const tier3Payload = {
+    ok: working.ok !== false,
+    status: sliceUtf8Safe(String(working.status || 'SUCCEEDED'), 32),
+    ...(working.errorCode ? { errorCode: sliceUtf8Safe(String(working.errorCode), 48) } : {}),
+    ...(working.companyOnly ? { companyOnly: true, projectionVersion: working.projectionVersion || 'v2_company_only' } : {}),
+    truncatedForMcpByteCeiling: true,
+    truncationTier: 3,
+    omittedItemCount: Math.max(
+      0,
+      originalItemCount - (Array.isArray(working.items) && working.items.length > 0 ? 1 : 0)
+    ),
+    ...(working.domain ? { domain: sliceUtf8Safe(String(working.domain), 80) } : {}),
+    ...(working.deliverabilityGrade ? { deliverabilityGrade: working.deliverabilityGrade } : {}),
+    ...(working.dmarcPolicy ? { dmarcPolicy: working.dmarcPolicy } : {}),
+    ...(working.spfAllMechanism ? { spfAllMechanism: working.spfAllMechanism } : {}),
+    ...(working.securityTxtStatus ? { securityTxtStatus: working.securityTxtStatus } : {}),
+    ...(Array.isArray(working.items)
+      ? { items: working.items.length > 0 ? [buildCompactItem(working.items[0])] : [] }
+      : {}),
+    ...(working.pagination
+      ? {
+          pagination: {
+            offset: working.pagination.offset ?? 0,
+            limit: working.pagination.limit ?? 1,
+            hasMore: Boolean(working.pagination.nextPageToken),
+            nextPageToken: working.pagination.nextPageToken ?? null,
+            nextCursor: working.pagination.nextPageToken ?? null,
+            paginationStatus: working.pagination.paginationStatus || 'TRUNCATED_HAS_MORE_MID_PAGE',
+          },
+        }
+      : {}),
+    reason: sliceUtf8Safe(
+      String(working.reason || `Truncated to fit ${safeMaxBytes}-byte MCP ceiling.`),
+      120
+    ),
+  };
+  const tier3 = buildMeasuredEnvelope(tier3Payload);
+  if (tier3.bytes <= safeMaxBytes) {
+    return tier3.env;
+  }
+
+  // Tier 4: Minimal emergency stub strictly within safeMaxBytes
+  const rewoundZeroToken = cursorResumeContext
+    ? computeRewoundCursorForDeliveredPrefix(cursorResumeContext, 0, originalNextToken)
+    : originalNextToken;
+  const tier4WithCursor = {
+    ok: working.ok !== false,
+    status: sliceUtf8Safe(String(working.status || 'SUCCEEDED'), 24),
+    truncatedForMcpByteCeiling: true,
+    truncationTier: 4,
+    omittedItemCount: originalItemCount,
+    items: [],
+    ...(working.pagination
+      ? {
+          pagination: {
+            hasMore: Boolean(rewoundZeroToken),
+            nextPageToken: rewoundZeroToken ?? null,
+            nextCursor: rewoundZeroToken ?? null,
+            paginationStatus: 'TRUNCATED_AT_BYTE_CEILING',
+          },
+        }
+      : {}),
+  };
+  const tier4Cand = buildMeasuredEnvelope(tier4WithCursor);
+  if (tier4Cand.bytes <= safeMaxBytes) {
+    return tier4Cand.env;
+  }
+
+  const tier4Minimal = {
+    ok: working.ok !== false,
+    truncatedForMcpByteCeiling: true,
+    truncationTier: 4,
+    omittedItemCount: originalItemCount,
+    items: [],
+  };
+  return buildMeasuredEnvelope(tier4Minimal).env;
 }
 
 export function validateMcpToolArguments(toolName, rawArgs) {
@@ -466,6 +628,30 @@ export function validateMcpToolArguments(toolName, rawArgs) {
   Object.assign(args, aliasNorm.normalized);
 
   if (toolName === 'resolve_b2b_domain_contacts') {
+    for (const limKey of ['limit', 'maxResults', 'max_results']) {
+      if (rawArgs && Object.prototype.hasOwnProperty.call(rawArgs, limKey) && rawArgs[limKey] !== undefined) {
+        if (
+          rawArgs[limKey] === null ||
+          (typeof rawArgs[limKey] === 'string' && rawArgs[limKey].trim() === '')
+        ) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_INPUT',
+            reason: `Parameter '${limKey}' must be an integer in [1, ${MCP_MAX_ITEMS_LIMIT}]`,
+          };
+        }
+        const rawLimCheck = validateBoundedIntegerParam(
+          rawArgs[limKey],
+          5,
+          1,
+          MCP_MAX_ITEMS_LIMIT,
+          limKey
+        );
+        if (!rawLimCheck.ok) {
+          return { ok: false, errorCode: 'INVALID_INPUT', reason: rawLimCheck.reason };
+        }
+      }
+    }
     if (args.limit !== undefined || args.maxResults !== undefined || args.max_results !== undefined) {
       const limCheck = validateBoundedIntegerParam(
         args.limit ?? args.maxResults ?? args.max_results,
@@ -513,7 +699,14 @@ export function validateMcpToolArguments(toolName, rawArgs) {
 }
 
 export async function handleMcpJsonRpcRequest(req, options = {}) {
-  if (!req || typeof req !== 'object' || Array.isArray(req) || req.jsonrpc !== '2.0') {
+  if (
+    !req ||
+    typeof req !== 'object' ||
+    Array.isArray(req) ||
+    req.jsonrpc !== '2.0' ||
+    typeof req.method !== 'string' ||
+    !req.method.trim()
+  ) {
     return {
       jsonrpc: '2.0',
       id: null,
@@ -523,24 +716,53 @@ export async function handleMcpJsonRpcRequest(req, options = {}) {
 
   const hasId = Object.prototype.hasOwnProperty.call(req, 'id') && req.id !== undefined;
   const reqId = hasId ? req.id : null;
-  if (hasId && reqId !== null && typeof reqId !== 'string' && typeof reqId !== 'number') {
-    return {
-      jsonrpc: '2.0',
-      id: null,
-      error: { code: -32600, message: 'Invalid request id type' },
-    };
-  }
-  if (typeof reqId === 'string' && Buffer.byteLength(reqId, 'utf8') > MCP_MAX_REQ_ID_BYTES) {
-    return {
-      jsonrpc: '2.0',
-      id: null,
-      error: { code: -32600, message: 'Request id exceeds maximum byte length' },
-    };
+  if (hasId) {
+    if (reqId !== null && typeof reqId !== 'string' && typeof reqId !== 'number') {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid request id type' },
+      };
+    }
+    if (typeof reqId === 'number' && !Number.isFinite(reqId)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid request id: non-finite number' },
+      };
+    }
+    if (typeof reqId === 'string' && /[\u0000-\u001F\u007F]/.test(reqId)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid request id: control characters not allowed' },
+      };
+    }
+    if (
+      reqId !== null &&
+      Buffer.byteLength(JSON.stringify(reqId), 'utf8') > MCP_MAX_REQ_ID_BYTES
+    ) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Request id exceeds maximum byte length' },
+      };
+    }
   }
 
-  const method = String(req.method || '');
-  if (!hasId || method.startsWith('notifications/')) {
+  if (!hasId) {
     return null;
+  }
+
+  const method = req.method.trim();
+  const safeMethodEcho = sliceUtf8Safe(method, 64);
+
+  if (method.startsWith('notifications/')) {
+    return {
+      jsonrpc: '2.0',
+      id: reqId,
+      error: { code: -32601, message: `Method not found: ${safeMethodEcho}` },
+    };
   }
 
   if (method === 'ping') {
@@ -576,84 +798,152 @@ export async function handleMcpJsonRpcRequest(req, options = {}) {
   }
 
   if (method === 'tools/call') {
-    const toolName = String(req.params?.name || '').trim();
-    const val = validateMcpToolArguments(toolName, req.params?.arguments);
+    if (!req.params || typeof req.params !== 'object' || Array.isArray(req.params)) {
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        error: {
+          code: -32602,
+          message: 'Invalid params: expected an object with tool name and arguments',
+        },
+      };
+    }
+
+    const toolName = String(req.params.name ?? '').trim();
+    const isKnownTool = MCP_TOOLS_MANIFEST.some((t) => t.name === toolName);
+    if (!isKnownTool) {
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        error: {
+          code: -32601,
+          message: `Unknown MCP tool '${sliceUtf8Safe(toolName, 64)}'`,
+        },
+      };
+    }
+
+    const maxBytes = options?.maxPayloadBytes ?? MCP_MAX_ENVELOPE_BYTES;
+    const val = validateMcpToolArguments(toolName, req.params.arguments);
     if (!val.ok) {
-      return truncateMcpResponseEnvelope(reqId, {
-        ok: false,
-        status: 'INVALID_INPUT',
-        errorCode: val.errorCode || 'INVALID_INPUT',
-        reason: val.reason,
-      });
+      return truncateMcpResponseEnvelope(
+        reqId,
+        {
+          ok: false,
+          status: 'INVALID_INPUT',
+          errorCode: val.errorCode || 'INVALID_INPUT',
+          reason: val.reason,
+        },
+        maxBytes
+      );
     }
 
     const args = val.args;
-    if (toolName === 'resolve_b2b_domain_contacts') {
-      const batchRes = await resolveB2bDomainContactsBatch(args, options);
-      return truncateMcpResponseEnvelope(reqId, batchRes);
-    }
+    const deadlineMs =
+      Number.isFinite(Number(options?.deadlineMs)) && Number(options.deadlineMs) > 0
+        ? Number(options.deadlineMs)
+        : DEFAULT_RUN_DEADLINE_MS;
+    const deadlineAtMs =
+      Number.isFinite(Number(options?.deadlineAtMs)) && Number(options.deadlineAtMs) > 0
+        ? Number(options.deadlineAtMs)
+        : Date.now() + deadlineMs;
+    const execOptions = {
+      ...options,
+      deadlineMs,
+      deadlineAtMs,
+    };
 
-    if (toolName === 'inspect_domain_dns_and_security_txt') {
-      const target = String(args.domain || args.query || args.company || args.url || '').trim();
-      const isCompanyOnly = args?.companyOnly === true || args?.company_only === true;
-      const singleRes = await enrichSingleB2bDomain(target, {
-        includeDnsPosture: true,
-        includeSecurityTxt: true,
-        fetchImpl: options?.fetchImpl || globalThis.fetch,
-        dnsLookup: options?.dnsLookup,
-        nowMs: options?.nowMs || Date.now(),
-        preferCurated: options?.preferCurated === true || args?.useSampleFixtures === true,
-        companyOnly: isCompanyOnly,
-      });
-      if (!singleRes.ok) {
-        return truncateMcpResponseEnvelope(reqId, singleRes);
+    try {
+      if (toolName === 'resolve_b2b_domain_contacts') {
+        const batchRes = await resolveB2bDomainContactsBatch(args, execOptions);
+        return truncateMcpResponseEnvelope(reqId, batchRes, maxBytes);
       }
-      if (singleRes.companyOnly) {
-        return truncateMcpResponseEnvelope(reqId, {
-          ok: true,
-          companyOnly: true,
-          projectionVersion: singleRes.projectionVersion || 'v2_company_only',
-          status: singleRes.profile.emptyResult ? 'EMPTY_RESULT' : 'SUCCEEDED',
-          ...singleRes.profile,
+
+      if (toolName === 'inspect_domain_dns_and_security_txt') {
+        const target = String(args.domain || args.query || args.company || args.url || '').trim();
+        const isCompanyOnly = args?.companyOnly === true || args?.company_only === true;
+        const singleRes = await enrichSingleB2bDomain(target, {
+          includeDnsPosture: true,
+          includeSecurityTxt: true,
+          fetchImpl: options?.fetchImpl || globalThis.fetch,
+          dnsLookup: options?.dnsLookup,
+          nowMs: options?.nowMs || Date.now(),
+          deadlineMs,
+          deadlineAtMs,
+          timeoutMs: options?.timeoutMs,
+          maxRetries: options?.maxRetries,
+          preferCurated: options?.preferCurated === true || args?.useSampleFixtures === true,
+          companyOnly: isCompanyOnly,
         });
+        if (!singleRes.ok) {
+          return truncateMcpResponseEnvelope(reqId, singleRes, maxBytes);
+        }
+        if (singleRes.companyOnly) {
+          return truncateMcpResponseEnvelope(
+            reqId,
+            {
+              ok: true,
+              companyOnly: true,
+              projectionVersion: singleRes.projectionVersion || 'v2_company_only',
+              status: singleRes.profile.emptyResult ? 'EMPTY_RESULT' : 'SUCCEEDED',
+              ...singleRes.profile,
+            },
+            maxBytes
+          );
+        }
+        return truncateMcpResponseEnvelope(
+          reqId,
+          {
+            ok: true,
+            status: singleRes.profile.emptyResult ? 'EMPTY_RESULT' : 'SUCCEEDED',
+            domain: singleRes.profile.domain,
+            organizationName: singleRes.profile.organizationName,
+            dataSource: singleRes.profile.dataSource,
+            emptyResult: singleRes.profile.emptyResult,
+            billable: singleRes.profile.billable,
+            emailGatewayProvider: singleRes.profile.emailGatewayProvider,
+            deliverabilityGrade: singleRes.profile.deliverabilityGrade,
+            dmarcPolicy: singleRes.profile.dmarcPolicy,
+            spfAllMechanism: singleRes.profile.spfAllMechanism,
+            securityTxtStatus: singleRes.profile.securityTxtStatus,
+            dnsPosture: singleRes.profile.dnsPosture,
+            securityTxt: singleRes.profile.securityTxt,
+          },
+          maxBytes
+        );
       }
-      return truncateMcpResponseEnvelope(reqId, {
-        ok: true,
-        status: singleRes.profile.emptyResult ? 'EMPTY_RESULT' : 'SUCCEEDED',
-        domain: singleRes.profile.domain,
-        organizationName: singleRes.profile.organizationName,
-        dataSource: singleRes.profile.dataSource,
-        emptyResult: singleRes.profile.emptyResult,
-        billable: singleRes.profile.billable,
-        emailGatewayProvider: singleRes.profile.emailGatewayProvider,
-        deliverabilityGrade: singleRes.profile.deliverabilityGrade,
-        dmarcPolicy: singleRes.profile.dmarcPolicy,
-        spfAllMechanism: singleRes.profile.spfAllMechanism,
-        securityTxtStatus: singleRes.profile.securityTxtStatus,
-        dnsPosture: singleRes.profile.dnsPosture,
-        securityTxt: singleRes.profile.securityTxt,
-      });
-    }
 
-    if (toolName === 'verify_email_deliverability_posture') {
-      const isCompanyOnly = args?.companyOnly === true || args?.company_only === true;
-      const postureRes = await verifyEmailDeliverabilityPosture(args, {
-        ...options,
-        companyOnly: isCompanyOnly,
-      });
-      return truncateMcpResponseEnvelope(reqId, postureRes);
-    }
+      if (toolName === 'verify_email_deliverability_posture') {
+        const isCompanyOnly = args?.companyOnly === true || args?.company_only === true;
+        const postureRes = await verifyEmailDeliverabilityPosture(args, {
+          ...execOptions,
+          companyOnly: isCompanyOnly,
+        });
+        return truncateMcpResponseEnvelope(reqId, postureRes, maxBytes);
+      }
 
-    return truncateMcpResponseEnvelope(reqId, {
-      ok: false,
-      status: 'INVALID_INPUT',
-      reason: `Unsupported tool '${toolName}'`,
-    });
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        error: {
+          code: -32601,
+          message: `Unknown MCP tool '${sliceUtf8Safe(toolName, 64)}'`,
+        },
+      };
+    } catch (internalErr) {
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        error: {
+          code: -32603,
+          message: `Internal error: ${sliceUtf8Safe(internalErr?.message || String(internalErr), 200)}`,
+        },
+      };
+    }
   }
 
   return {
     jsonrpc: '2.0',
     id: reqId,
-    error: { code: -32601, message: `Method not found: ${method}` },
+    error: { code: -32601, message: `Method not found: ${safeMethodEcho}` },
   };
 }
