@@ -13,6 +13,7 @@
  */
 
 import fs from 'node:fs';
+import { containsLiveSecretToken } from './egress_guard.mjs';
 import {
   normalizeAdPulseInputAliases,
   parseGoogleAdsTransparencyUrl,
@@ -786,14 +787,14 @@ function validateJsonRpcRequestId(rawId) {
     if (
       /[\u0000-\u001F\u007F]/.test(rawId) ||
       Buffer.byteLength(rawId, 'utf8') > MCP_MAX_REQ_ID_BYTES ||
-      Buffer.byteLength(JSON.stringify(rawId), 'utf8') > MCP_MAX_REQ_ID_BYTES + 2
+      Buffer.byteLength(JSON.stringify(rawId), 'utf8') > MCP_MAX_REQ_ID_BYTES
     ) {
       return { valid: false, id: null };
     }
     return { valid: true, id: rawId };
   }
   if (typeof rawId === 'number' && Number.isFinite(rawId)) {
-    const strLen = Buffer.byteLength(String(rawId), 'utf8');
+    const strLen = Buffer.byteLength(JSON.stringify(rawId), 'utf8');
     if (strLen > MCP_MAX_REQ_ID_BYTES) {
       return { valid: false, id: null };
     }
@@ -882,10 +883,33 @@ export function validateMcpToolArguments(toolName, rawArgs) {
     }
   }
 
+  if (containsLiveSecretToken(JSON.stringify(args))) {
+    return {
+      ok: false,
+      message: 'Arguments rejected by Zero-Trust live secret guard',
+    };
+  }
+
   for (const aliasKey of ['domain', 'brand', 'company', 'advertiser', 'url', 'country', 'region', 'cursor']) {
     if (args[aliasKey] !== undefined && args[aliasKey] !== null && typeof args[aliasKey] !== 'string') {
       return { ok: false, message: `Invalid ${aliasKey}: expected a string` };
     }
+  }
+  if (
+    rawArgs &&
+    Object.prototype.hasOwnProperty.call(rawArgs, 'advertiserId') &&
+    rawArgs.advertiserId !== undefined &&
+    typeof rawArgs.advertiserId !== 'string'
+  ) {
+    return { ok: false, message: 'Invalid advertiserId: expected a string' };
+  }
+  if (
+    rawArgs &&
+    Object.prototype.hasOwnProperty.call(rawArgs, 'query') &&
+    rawArgs.query !== undefined &&
+    typeof rawArgs.query !== 'string'
+  ) {
+    return { ok: false, message: 'Invalid query: expected a string' };
   }
 
   const aliasNorm = normalizeAdPulseInputAliases(args);
@@ -963,6 +987,9 @@ export function validateMcpToolArguments(toolName, rawArgs) {
   }
 
   if (args.maxPages !== undefined) {
+    if (args.maxPages === null) {
+      return { ok: false, message: "Parameter 'maxPages' must be an integer in [1, 5] (got null)" };
+    }
     const check = validateBoundedIntegerParam(args.maxPages, 'maxPages', 1, 5, 5, false);
     if (!check.ok) {
       return { ok: false, message: check.reason };
@@ -970,6 +997,9 @@ export function validateMcpToolArguments(toolName, rawArgs) {
   }
 
   if (args.maxEntities !== undefined) {
+    if (args.maxEntities === null) {
+      return { ok: false, message: "Parameter 'maxEntities' must be an integer in [1, 3] (got null)" };
+    }
     const check = validateBoundedIntegerParam(args.maxEntities, 'maxEntities', 1, 3, 3, false);
     if (!check.ok) {
       return { ok: false, message: check.reason };
@@ -977,6 +1007,12 @@ export function validateMcpToolArguments(toolName, rawArgs) {
   }
 
   if (canonicalToolName === 'resolve_google_ads_advertiser') {
+    if (args.query !== undefined && typeof args.query !== 'string') {
+      return { ok: false, message: 'Invalid query: expected a string' };
+    }
+    if (args.advertiserId !== undefined && typeof args.advertiserId !== 'string') {
+      return { ok: false, message: 'Invalid advertiserId: expected a string' };
+    }
     const hasResolveQuery = typeof args.query === 'string' && args.query.trim().length > 0;
     const hasResolveAdvId =
       typeof args.advertiserId === 'string' && args.advertiserId.trim().length > 0;
@@ -990,6 +1026,12 @@ export function validateMcpToolArguments(toolName, rawArgs) {
       return {
         ok: false,
         message: `Invalid query: exceeds maximum length of ${MAX_QUERY_LENGTH} characters`,
+      };
+    }
+    if (hasResolveAdvId && !ADVERTISER_ID_RE.test(args.advertiserId.trim())) {
+      return {
+        ok: false,
+        message: 'Invalid advertiserId: expected canonical AR... format (e.g. AR16735076323512287233)',
       };
     }
     return { ok: true, args };
@@ -1036,31 +1078,29 @@ export function validateMcpToolArguments(toolName, rawArgs) {
     }
   }
 
-  if (args.limit !== undefined) {
-    const check = validateBoundedIntegerParam(
-      args.limit,
-      'limit',
-      1,
-      MCP_MAX_ITEMS_LIMIT,
-      15,
-      false
-    );
-    if (!check.ok) {
-      return { ok: false, message: check.reason };
-    }
-  }
-
-  if (args.maxResults !== undefined) {
-    const check = validateBoundedIntegerParam(
-      args.maxResults,
-      'maxResults',
-      1,
-      MCP_MAX_ITEMS_LIMIT,
-      15,
-      false
-    );
-    if (!check.ok) {
-      return { ok: false, message: check.reason };
+  for (const limitKey of ['limit', 'maxResults', 'max_results']) {
+    if (
+      rawArgs &&
+      Object.prototype.hasOwnProperty.call(rawArgs, limitKey) &&
+      rawArgs[limitKey] !== undefined
+    ) {
+      if (rawArgs[limitKey] === null) {
+        return {
+          ok: false,
+          message: `Parameter '${limitKey}' must be an integer in [1, ${MCP_MAX_ITEMS_LIMIT}] (got null)`,
+        };
+      }
+      const check = validateBoundedIntegerParam(
+        rawArgs[limitKey],
+        limitKey,
+        1,
+        MCP_MAX_ITEMS_LIMIT,
+        15,
+        false
+      );
+      if (!check.ok) {
+        return { ok: false, message: check.reason };
+      }
     }
   }
 
@@ -1309,7 +1349,7 @@ export async function handleMcpJsonRpcRequest(request, options = {}) {
       }
 
       // search_google_ads_transparency
-      const requestedLimit = Number(args.limit ?? args.maxResults ?? 15);
+      const requestedLimit = Number(args.limit ?? args.maxResults ?? args.max_results ?? 15);
       const clampedLimit = Math.min(MCP_MAX_ITEMS_LIMIT, Math.max(1, requestedLimit));
 
       const actorRes = await runGoogleAdsTransparencyActor(
@@ -1325,6 +1365,7 @@ export async function handleMcpJsonRpcRequest(request, options = {}) {
           maxResults: clampedLimit,
           maxPages: args.maxPages,
           pageToken: args.pageToken,
+          maxRunDurationMs: options.deadlineMs,
           timeoutMs: options.timeoutMs,
           maxRetries: options.maxRetries,
         },

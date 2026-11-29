@@ -26,6 +26,8 @@ export const PLAYGROUND_CSP_HEADER =
 
 export const MAX_PLAYGROUND_BODY_BYTES = 65536;
 export const PLAYGROUND_REQUEST_TIMEOUT_MS = 25000;
+export const PLAYGROUND_HEADERS_TIMEOUT_MS = 15000;
+export const MAX_INFLIGHT = 8;
 
 const ALLOWED_HOST_HEADER_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
 
@@ -242,6 +244,11 @@ export async function createAdPulsePreviewServer(options = {}) {
     Number.isInteger(options.maxBodyBytes) && options.maxBodyBytes > 0
       ? options.maxBodyBytes
       : MAX_PLAYGROUND_BODY_BYTES;
+  const maxInflight =
+    Number.isInteger(options.maxInflight) && options.maxInflight > 0
+      ? options.maxInflight
+      : MAX_INFLIGHT;
+  let activeInflight = 0;
 
   const server = http.createServer((req, res) => {
     req.setTimeout(PLAYGROUND_REQUEST_TIMEOUT_MS, () => {
@@ -339,9 +346,38 @@ export async function createAdPulsePreviewServer(options = {}) {
         return;
       }
 
+      if (activeInflight >= maxInflight) {
+        sendJson(res, 429, {
+          ok: false,
+          error: `Too Many Requests: maximum concurrent playground requests (${maxInflight}) exceeded`,
+        });
+        return;
+      }
+
+      activeInflight += 1;
+      let slotReleased = false;
+      const releaseSlot = () => {
+        if (!slotReleased) {
+          slotReleased = true;
+          activeInflight = Math.max(0, activeInflight - 1);
+        }
+      };
+
+      const reqAbortController = new AbortController();
+      res.on('close', () => {
+        releaseSlot();
+        if (!res.writableEnded) {
+          reqAbortController.abort();
+        }
+      });
+
       const chunks = [];
       let totalBytes = 0;
       let abortedForSize = false;
+
+      req.on('error', () => {
+        releaseSlot();
+      });
 
       req.on('data', (chunk) => {
         if (abortedForSize) return;
@@ -349,6 +385,7 @@ export async function createAdPulsePreviewServer(options = {}) {
         totalBytes += buf.length;
         if (totalBytes > maxBodyBytes) {
           abortedForSize = true;
+          releaseSlot();
           sendJson(res, 413, {
             ok: false,
             error: `Payload Too Large: request body exceeds ${maxBodyBytes} byte limit`,
@@ -360,12 +397,16 @@ export async function createAdPulsePreviewServer(options = {}) {
       });
 
       req.on('end', async () => {
-        if (abortedForSize || res.headersSent || res.writableEnded) return;
+        if (abortedForSize || reqAbortController.signal.aborted || res.headersSent || res.writableEnded) {
+          releaseSlot();
+          return;
+        }
         const rawBody = Buffer.concat(chunks, totalBytes).toString('utf8');
         let parsedBody;
         try {
           parsedBody = JSON.parse(rawBody);
         } catch {
+          releaseSlot();
           sendJson(res, 200, {
             jsonrpc: '2.0',
             id: null,
@@ -381,8 +422,9 @@ export async function createAdPulsePreviewServer(options = {}) {
           const rpcResponse = await handleMcpJsonRpcRequest(parsedBody, {
             fetchImpl: options.fetchImpl,
             dnsLookup: options.dnsLookup,
+            signal: reqAbortController.signal,
           });
-          if (res.headersSent || res.writableEnded) return;
+          if (reqAbortController.signal.aborted || res.headersSent || res.writableEnded) return;
           if (rpcResponse === null) {
             applySecurityHeaders(res, true);
             res.writeHead(204);
@@ -391,14 +433,18 @@ export async function createAdPulsePreviewServer(options = {}) {
           }
           sendJson(res, 200, rpcResponse);
         } catch (err) {
-          sendJson(res, 500, {
-            jsonrpc: '2.0',
-            id: null,
-            error: {
-              code: -32603,
-              message: err?.message || 'Internal server error',
-            },
-          });
+          if (!reqAbortController.signal.aborted) {
+            sendJson(res, 500, {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32603,
+                message: err?.message || 'Internal server error',
+              },
+            });
+          }
+        } finally {
+          releaseSlot();
         }
       });
       return;
@@ -406,6 +452,9 @@ export async function createAdPulsePreviewServer(options = {}) {
 
     sendJson(res, 404, { ok: false, error: 'Route not found' });
   });
+
+  server.headersTimeout = PLAYGROUND_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = PLAYGROUND_REQUEST_TIMEOUT_MS;
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -425,6 +474,9 @@ export async function createAdPulsePreviewServer(options = {}) {
     url: `http://127.0.0.1:${actualPort}`,
     close: () =>
       new Promise((resolve) => {
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
         server.close(() => resolve());
       }),
   };

@@ -320,22 +320,39 @@ export function createEphemeralHttpsAgent(timeoutMs = 6000, pinnedAddress = null
     maxSockets: 4,
     timeout: safeTimeout,
   };
-  if (
-    pinnedAddress &&
-    typeof pinnedAddress.address === 'string' &&
-    pinnedAddress.address &&
-    !isPrivateOrReservedIp(pinnedAddress.address)
-  ) {
-    const pinnedIp = pinnedAddress.address;
-    const pinnedFam = pinnedAddress.family === 6 ? 6 : 4;
+  const candidateList = Array.isArray(pinnedAddress)
+    ? pinnedAddress
+    : pinnedAddress && typeof pinnedAddress === 'object'
+      ? [pinnedAddress]
+      : [];
+  const vettedAddrs = [];
+  for (const rec of candidateList) {
+    const addr = typeof rec?.address === 'string' ? rec.address.trim() : '';
+    if (addr && !isPrivateOrReservedIp(addr)) {
+      vettedAddrs.push({
+        address: addr,
+        family: rec.family === 6 || net.isIP(addr) === 6 ? 6 : 4,
+      });
+    }
+  }
+  if (vettedAddrs.length > 0) {
+    const primary = vettedAddrs[0];
     agentOpts.lookup = (_host, opts, cb) => {
       if (typeof opts === 'function') {
-        return opts(null, pinnedIp, pinnedFam);
+        return opts(null, primary.address, primary.family);
       }
       if (opts && opts.all) {
-        return cb(null, [{ address: pinnedIp, family: pinnedFam }]);
+        return cb(
+          null,
+          vettedAddrs.map((entry) => ({ address: entry.address, family: entry.family }))
+        );
       }
-      return cb(null, pinnedIp, pinnedFam);
+      const requestedFamily = Number(opts?.family || 0);
+      const chosen =
+        (requestedFamily === 4 || requestedFamily === 6
+          ? vettedAddrs.find((entry) => entry.family === requestedFamily)
+          : null) || primary;
+      return cb(null, chosen.address, chosen.family);
     };
   }
   return new https.Agent(agentOpts);
@@ -371,10 +388,20 @@ function wrapNodeStreamAsFetchBody(incomingRes, decodedStream) {
     settlePending();
   });
   decodedStream.on('end', () => {
+    if (incomingRes && incomingRes.complete === false && !streamErr) {
+      const truncErr = new Error('Upstream HTTP response terminated prematurely before completion');
+      truncErr.code = 'TRUNCATED_HTTP_RESPONSE';
+      streamErr = truncErr;
+    }
     ended = true;
     settlePending();
   });
   decodedStream.on('close', () => {
+    if (!ended && incomingRes && incomingRes.complete === false && !streamErr) {
+      const truncErr = new Error('Upstream HTTP response socket closed prematurely before completion');
+      truncErr.code = 'TRUNCATED_HTTP_RESPONSE';
+      streamErr = truncErr;
+    }
     ended = true;
     settlePending();
   });
@@ -467,20 +494,21 @@ export function executePinnedHttpsRequest(urlStr, options = {}) {
     }
   }
 
+  const safeTimeoutMs = Math.max(250, Math.min(23000, Number(options.timeoutMs) || 6000));
+  const maxDecompressBytes = Math.max(
+    65536,
+    Number(options.maxDecompressBytes || options.maxResponseBytes) || 4 * 1024 * 1024
+  );
+  const defaultMaxTextBytes = Math.max(
+    1024,
+    Number(options.maxResponseBytes) || 2 * 1024 * 1024
+  );
   const agent =
     options.agent ||
-    createEphemeralHttpsAgent(options.timeoutMs || 6000, options.pinnedAddress || null);
+    createEphemeralHttpsAgent(safeTimeoutMs, options.pinnedAddresses || options.pinnedAddress || null);
   const signal = options.signal || null;
 
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      const abortErr = new Error('The operation was aborted');
-      abortErr.name = 'AbortError';
-      agent.destroy();
-      reject(abortErr);
-      return;
-    }
-
     let settled = false;
     let activeRes = null;
 
@@ -493,6 +521,7 @@ export function executePinnedHttpsRequest(urlStr, options = {}) {
         method,
         headers: rawHeaders,
         agent,
+        timeout: safeTimeoutMs,
         servername: net.isIP(parsed.hostname) === 0 ? parsed.hostname : undefined,
       },
       (res) => {
@@ -504,11 +533,13 @@ export function executePinnedHttpsRequest(urlStr, options = {}) {
         let decodedStream = res;
         if (status !== 204 && status !== 304 && !(status >= 300 && status < 400)) {
           if (encoding === 'gzip' || encoding === 'x-gzip') {
-            decodedStream = res.pipe(zlib.createGunzip());
+            decodedStream = res.pipe(zlib.createGunzip({ maxOutputLength: maxDecompressBytes }));
           } else if (encoding === 'deflate') {
-            decodedStream = res.pipe(zlib.createInflate());
+            decodedStream = res.pipe(zlib.createInflate({ maxOutputLength: maxDecompressBytes }));
           } else if (encoding === 'br') {
-            decodedStream = res.pipe(zlib.createBrotliDecompress());
+            decodedStream = res.pipe(
+              zlib.createBrotliDecompress({ maxOutputLength: maxDecompressBytes })
+            );
           }
         }
 
@@ -524,21 +555,57 @@ export function executePinnedHttpsRequest(urlStr, options = {}) {
             },
           },
           body,
-          async text() {
+          async text(maxBytes = defaultMaxTextBytes) {
+            const safeCap = Math.max(1, Number(maxBytes) || defaultMaxTextBytes);
             const reader = body.getReader();
             const chunks = [];
             let total = 0;
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              chunks.push(value);
-              total += value.length;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+                total += buf.length;
+                if (total > safeCap) {
+                  await reader.cancel().catch(() => {});
+                  const capErr = new Error(
+                    `Response body exceeded ${safeCap} byte ceiling`
+                  );
+                  capErr.code = 'MAX_RESPONSE_BYTES_EXCEEDED';
+                  throw capErr;
+                }
+                chunks.push(buf);
+              }
+            } finally {
+              try {
+                reader.releaseLock();
+              } catch {
+                // Ignore lock release error
+              }
             }
             return Buffer.concat(chunks, total).toString('utf8');
           },
         });
       }
     );
+
+    req.on('error', (err) => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      agent.destroy();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    req.on('timeout', () => {
+      const timeoutErr = new Error(`Pinned HTTPS socket timed out after ${safeTimeoutMs}ms`);
+      timeoutErr.name = 'TimeoutError';
+      timeoutErr.code = 'ETIMEDOUT';
+      req.destroy(timeoutErr);
+    });
 
     const onAbort = () => {
       const abortErr = new Error('The operation was aborted');
@@ -554,6 +621,11 @@ export function executePinnedHttpsRequest(urlStr, options = {}) {
       }
     };
 
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -563,17 +635,6 @@ export function executePinnedHttpsRequest(urlStr, options = {}) {
         signal.removeEventListener('abort', onAbort);
       }
       agent.destroy();
-    });
-
-    req.on('error', (err) => {
-      if (signal) {
-        signal.removeEventListener('abort', onAbort);
-      }
-      agent.destroy();
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
     });
 
     if (bodyBuf) {

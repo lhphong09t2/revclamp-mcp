@@ -2054,7 +2054,7 @@ export async function executeGoogleAdsRpcPost(endpointUrl, fReqPayload, options 
             }
             throw new Error(reasonStr || 'DNS resolution failed');
           }
-          pinnedAddress = dnsCheck.addresses?.[0] || null;
+          pinnedAddress = dnsCheck.addresses || null;
         }
         const response = hasCustomFetch
           ? await fetchImpl(endpointUrl, {
@@ -2071,6 +2071,7 @@ export async function executeGoogleAdsRpcPost(endpointUrl, fReqPayload, options 
               agent: createEphemeralHttpsAgent(effectiveTimeoutMs, pinnedAddress),
               signal: controller.signal,
               timeoutMs: effectiveTimeoutMs,
+              maxDecompressBytes: MAX_RPC_RESPONSE_BYTES,
             });
         lastStatusCode = Number(response?.status || 0);
         const locationHeader = String(response?.headers?.get?.('location') ?? '');
@@ -3897,7 +3898,7 @@ export async function fetchAndExtractStaticAdCopy(previewUrl, options = {}) {
             }
             throw new Error(reasonStr || 'DNS resolution failed');
           }
-          pinnedAddress = dnsCheck.addresses?.[0] || null;
+          pinnedAddress = dnsCheck.addresses || null;
         }
         const response = hasCustomFetch
           ? await fetchImpl(previewUrl, {
@@ -3912,6 +3913,7 @@ export async function fetchAndExtractStaticAdCopy(previewUrl, options = {}) {
               agent: createEphemeralHttpsAgent(timeoutMs, pinnedAddress),
               signal: controller.signal,
               timeoutMs,
+              maxDecompressBytes: MAX_RPC_RESPONSE_BYTES,
             });
         const status = Number(response?.status || 0);
         const locationHeader = String(response?.headers?.get?.('location') ?? '');

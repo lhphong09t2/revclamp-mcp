@@ -207,6 +207,67 @@ export function computeRunEconomicsTelemetry({
   };
 }
 
+const ALLOWED_APIFY_API_HOST = 'api.apify.com';
+const MAX_APIFY_API_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedApifyText(res, maxBytes = MAX_APIFY_API_RESPONSE_BYTES) {
+  if (!res) return '';
+  const cl =
+    typeof res.headers?.get === 'function' ? Number(res.headers.get('content-length')) : NaN;
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        total += buf.length;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release error
+      }
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+  if (typeof res.text === 'function') {
+    const raw = await res.text();
+    if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+      throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+    }
+    return raw;
+  }
+  if (typeof res.json === 'function') {
+    const obj = await res.json();
+    const str = JSON.stringify(obj);
+    if (Buffer.byteLength(str, 'utf8') > maxBytes) {
+      throw new Error(`Apify API response exceeded ${maxBytes} byte ceiling`);
+    }
+    return str;
+  }
+  return '';
+}
+
+async function readBoundedApifyJson(res, maxBytes = MAX_APIFY_API_RESPONSE_BYTES) {
+  if (res && !res.body && typeof res.text !== 'function' && typeof res.json === 'function') {
+    return res.json();
+  }
+  const text = await readBoundedApifyText(res, maxBytes);
+  return text && text.trim() ? JSON.parse(text) : null;
+}
+
 /**
  * Validates that an Apify API base URL is safe (`https://api.apify.com` by default).
  * When `rawApiBaseUrl` is an internal HTTP endpoint on Apify Cloud and a valid HTTPS
@@ -216,22 +277,36 @@ export function computeRunEconomicsTelemetry({
  * @param {string} [fallbackPublicBaseUrl]
  * @returns {string}
  */
-function resolveSafeApifyApiBaseUrl(rawApiBaseUrl, fallbackPublicBaseUrl = undefined) {
+export function resolveSafeApifyApiBaseUrl(rawApiBaseUrl, fallbackPublicBaseUrl = undefined) {
+  const isAllowedApifyBase = (urlCandidate) => {
+    const check = verifyEgressUrlSsrfSafe(urlCandidate);
+    if (!check.safe) {
+      return { ok: false, reason: check.reason };
+    }
+    if (check.hostname !== ALLOWED_APIFY_API_HOST) {
+      return {
+        ok: false,
+        reason: `Host '${check.hostname}' is not in Apify API host allowlist (${ALLOWED_APIFY_API_HOST})`,
+      };
+    }
+    return { ok: true, url: urlCandidate };
+  };
+
   const candidate = String(rawApiBaseUrl || fallbackPublicBaseUrl || 'https://api.apify.com')
     .trim()
     .replace(/\/+$/, '');
-  const ssrf = verifyEgressUrlSsrfSafe(candidate);
-  if (!ssrf.safe) {
-    if (fallbackPublicBaseUrl) {
-      const publicCandidate = String(fallbackPublicBaseUrl).trim().replace(/\/+$/, '');
-      const publicSsrf = verifyEgressUrlSsrfSafe(publicCandidate);
-      if (publicSsrf.safe) {
-        return publicCandidate;
-      }
-    }
-    throw new Error(`Invalid or unsafe APIFY_API_BASE_URL '${candidate}': ${ssrf.reason}`);
+  const primary = isAllowedApifyBase(candidate);
+  if (primary.ok) {
+    return primary.url;
   }
-  return candidate;
+  if (fallbackPublicBaseUrl) {
+    const publicCandidate = String(fallbackPublicBaseUrl).trim().replace(/\/+$/, '');
+    const fallback = isAllowedApifyBase(publicCandidate);
+    if (fallback.ok) {
+      return fallback.url;
+    }
+  }
+  throw new Error(`Invalid or unsafe APIFY_API_BASE_URL '${candidate}': ${primary.reason}`);
 }
 
 /**
@@ -348,6 +423,7 @@ export async function loadApifyActorInput(
     try {
       const res = await fetchImpl(url, {
         method: 'GET',
+        redirect: 'error',
         headers: {
           authorization: `Bearer ${token}`,
           accept: 'application/json',
@@ -355,7 +431,7 @@ export async function loadApifyActorInput(
         signal: controller.signal,
       });
       if (res.status === 200) {
-        const text = await res.text();
+        const text = await readBoundedApifyText(res);
         const parsed = text && text.trim() ? JSON.parse(text) : {};
         return applyAtHomeSchemaDefaults(parsed);
       }
@@ -497,6 +573,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
       try {
         const res = await fetchImpl(`${apiBase}/v2/users/me`, {
           method: 'GET',
+          redirect: 'error',
           headers: {
             authorization: `Bearer ${token}`,
             accept: 'application/json',
@@ -504,13 +581,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
           signal: controller.signal,
         });
         if (res && res.status >= 200 && res.status < 300) {
-          let body = null;
-          if (typeof res.json === 'function') {
-            body = await res.json();
-          } else if (typeof res.text === 'function') {
-            const txt = await res.text();
-            body = txt && txt.trim() ? JSON.parse(txt) : null;
-          }
+          const body = await readBoundedApifyJson(res);
           const fetchedTier = String(
             body?.data?.plan?.tier ||
               body?.data?.userTier ||
@@ -600,6 +671,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(checkpointRecordUrl, {
             method: 'GET',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               accept: 'application/json',
@@ -610,7 +682,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
             return null;
           }
           if (res.status >= 200 && res.status < 300) {
-            const text = await res.text();
+            const text = await readBoundedApifyText(res);
             const loaded = text && text.trim() ? JSON.parse(text) : null;
             if (
               loaded &&
@@ -633,6 +705,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(checkpointRecordUrl, {
             method: 'PUT',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               'content-type': 'application/json; charset=utf-8',
@@ -654,6 +727,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(outputRecordUrl, {
             method: 'PUT',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               'content-type': 'application/json; charset=utf-8',
@@ -678,6 +752,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(`${datasetItemsUrl}?fields=creativeId&clean=1`, {
             method: 'GET',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               accept: 'application/json',
@@ -685,7 +760,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
             signal: controller.signal,
           });
           if (res.status >= 200 && res.status < 300) {
-            const text = await res.text();
+            const text = await readBoundedApifyText(res);
             const parsed = text && text.trim() ? JSON.parse(text) : [];
             const arr = Array.isArray(parsed)
               ? parsed
@@ -708,6 +783,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
         try {
           const res = await fetchImpl(datasetItemsUrl, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               'content-type': 'application/json; charset=utf-8',
@@ -888,6 +964,7 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
             try {
               const res = await fetchImpl(chargeUrl, {
                 method: 'POST',
+                redirect: 'error',
                 headers: {
                   authorization: `Bearer ${token}`,
                   'content-type': 'application/json; charset=utf-8',
@@ -912,23 +989,20 @@ export function createApifyPlatformHooks(env = process.env, fetchImpl = globalTh
                 await new Promise((r) => setTimeout(r, 150));
                 continue;
               }
-              const bodyText =
-                typeof res?.text === 'function'
-                  ? await Promise.race([
-                      res.text(),
-                      new Promise((_, reject) => {
-                        if (controller.signal.aborted) {
-                          reject(new Error('AbortError: charge response body timed out'));
-                          return;
-                        }
-                        controller.signal.addEventListener(
-                          'abort',
-                          () => reject(new Error('AbortError: charge response body timed out')),
-                          { once: true }
-                        );
-                      }),
-                    ])
-                  : '';
+              const bodyText = await Promise.race([
+                readBoundedApifyText(res),
+                new Promise((_, reject) => {
+                  if (controller.signal.aborted) {
+                    reject(new Error('AbortError: charge response body timed out'));
+                    return;
+                  }
+                  controller.signal.addEventListener(
+                    'abort',
+                    () => reject(new Error('AbortError: charge response body timed out')),
+                    { once: true }
+                  );
+                }),
+              ]);
               return { status: res.status, bodyText };
             } catch (err) {
               lastPostErr = err;
