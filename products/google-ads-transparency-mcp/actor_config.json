@@ -4,7 +4,7 @@
     "type": "pay_per_event",
     "actorStartFeeUsdc": 0.001,
     "priceUsdc": 0.0012,
-    "costCeilingUsdc": 0.0001,
+    "costCeilingUsdc": 0.00025,
     "platformFeeRate": 0.2,
     "minMarginMultiplier": 2.5
   },
@@ -22,7 +22,7 @@
   ],
   "manifest": {
     "name": "google-ads-transparency-mcp",
-    "version": "1.0.19",
+    "version": "1.0.20",
     "title": "Google Ads Transparency Center Scraper & MCP | RevClamp AdPulse",
     "websiteUrl": "https://revclamp.com",
     "description": "Google Ads Transparency Center and Google Ad Library scraper & MCP server. Find verified advertiser entities and extract active or historical ad creatives (Text, Image, Video), preview links, and run dates. Independent tool by RevClamp.",

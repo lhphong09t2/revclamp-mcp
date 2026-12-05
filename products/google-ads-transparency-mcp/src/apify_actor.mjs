@@ -36,7 +36,7 @@ export const ACTOR_PRICING_CONTRACT = Object.freeze({
   eventName: 'ad-creative-scraped',
   actorStartFeeUsdc: 0.001,
   priceUsdc: 0.0012,
-  costCeilingUsdc: 0.0001,
+  costCeilingUsdc: 0.00025,
   platformFeeRate: 0.2,
   netPriceUsdc: 0.00096,
   minMarginMultiplier: 2.5,
@@ -344,7 +344,7 @@ export async function loadApifyActorInput(
     ) {
       delete next.query;
     }
-    if ((next.maxResults === 40 || next.maxResults === 5) && hasNonEmptyAlias(['limit', 'max_results'])) {
+    if ((next.maxResults === 40 || next.maxResults === 20 || next.maxResults === 5) && hasNonEmptyAlias(['limit', 'max_results'])) {
       delete next.maxResults;
     }
     if (
@@ -372,7 +372,7 @@ export async function loadApifyActorInput(
         Object.prototype.hasOwnProperty.call(next, 'max_results');
       return {
         query: 'Stripe',
-        ...(!hasExplicitLimit ? { maxResults: 5 } : {}),
+        ...(!hasExplicitLimit ? { maxResults: 20 } : {}),
         ...next,
       };
     }
