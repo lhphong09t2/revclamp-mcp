@@ -5,7 +5,7 @@
     "eventName": "job-posting-normalized",
     "actorStartFeeUsdc": 0.001,
     "priceUsdc": 0.0015,
-    "costCeilingUsdc": 0.0002,
+    "costCeilingUsdc": 0.00035,
     "platformFeeRate": 0.2,
     "minMarginMultiplier": 2.5
   },
@@ -24,7 +24,7 @@
   "manifest": {
     "name": "unified-ats-jobs-mcp",
     "title": "Unified B2B ATS Jobs Scraper & MCP (Greenhouse, Workday, Lever, Ashby) | RevClamp TalentPulse",
-    "version": "1.0.14",
+    "version": "1.0.15",
     "websiteUrl": "https://revclamp.com",
     "description": "Unified B2B ATS Jobs Scraper & MCP across Greenhouse, Workday CXS, Ashby, Lever, and SmartRecruiters with salary normalization, hiring velocity signals, and tech-stack extraction. Independent B2B intelligence tool by RevClamp.",
     "categories": ["LEAD_GENERATION", "AI", "JOBS", "BUSINESS"],

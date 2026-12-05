@@ -68,8 +68,8 @@
       "type": "integer",
       "description": "Maximum number of normalized job postings to return in a single call (bounded to 1..50).",
       "editor": "number",
-      "default": 5,
-      "prefill": 5,
+      "default": 20,
+      "prefill": 20,
       "minimum": 1,
       "maximum": 50
     },

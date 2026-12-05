@@ -32,7 +32,7 @@ export const ACTOR_PRICING_CONTRACT = Object.freeze({
   eventName: 'job-posting-normalized',
   actorStartFeeUsdc: 0.001,
   priceUsdc: 0.0015,
-  costCeilingUsdc: 0.0002,
+  costCeilingUsdc: 0.00035,
   platformFeeRate: 0.2,
   netPriceUsdc: 0.0012,
   minMarginMultiplier: 2.5,
@@ -332,7 +332,7 @@ export async function loadApifyActorInput(
     ) {
       delete next.query;
     }
-    if (next.maxResults === 5 && hasNonEmptyAlias(['limit', 'max_results'])) {
+    if ((next.maxResults === 20 || next.maxResults === 5) && hasNonEmptyAlias(['limit', 'max_results'])) {
       delete next.maxResults;
     }
     if (
@@ -359,7 +359,7 @@ export async function loadApifyActorInput(
         Object.prototype.hasOwnProperty.call(next, 'max_results');
       return {
         query: 'linear',
-        ...(!hasExplicitLimit ? { maxResults: 5 } : {}),
+        ...(!hasExplicitLimit ? { maxResults: 20 } : {}),
         ...next,
       };
     }
