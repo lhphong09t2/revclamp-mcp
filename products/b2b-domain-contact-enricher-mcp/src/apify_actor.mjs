@@ -20,7 +20,7 @@ export const ACTOR_PRICING_CONTRACT = Object.freeze({
   eventName: 'domain-contact-profile-enriched',
   actorStartFeeUsdc: 0.001,
   priceUsdc: 0.002,
-  costCeilingUsdc: 0.00015,
+  costCeilingUsdc: 0.0003,
   platformFeeRate: 0.2,
   netPriceUsdc: 0.0016,
   minMarginMultiplier: 2.5,
@@ -272,6 +272,8 @@ export async function loadApifyActorInput(
 
   const isAtHome = env?.APIFY_IS_AT_HOME === '1' || env?.APIFY_IS_AT_HOME === 'true';
   const DEFAULT_SCHEMA_QUERY =
+    'stripe.com, linear.app, cloudflare.com, shopify.com, notion.so, figma.com, supabase.com, vercel.com, coinbase.com, openai.com';
+  const PREVIOUS_SCHEMA_QUERY =
     'stripe.com, linear.app, cloudflare.com, shopify.com';
   const LEGACY_SCHEMA_QUERY =
     'stripe.com, linear.app, cloudflare.com, shopify.com, github.com';
@@ -288,13 +290,15 @@ export async function loadApifyActorInput(
         return String(v).trim() !== '';
       });
     if (
-      (next.query === DEFAULT_SCHEMA_QUERY || next.query === LEGACY_SCHEMA_QUERY) &&
+      (next.query === DEFAULT_SCHEMA_QUERY ||
+        next.query === PREVIOUS_SCHEMA_QUERY ||
+        next.query === LEGACY_SCHEMA_QUERY) &&
       hasNonEmptyAlias(['domains', 'domain', 'company', 'url'])
     ) {
       delete next.query;
     }
     if (
-      (next.maxResults === 4 || next.maxResults === 5) &&
+      (next.maxResults === 10 || next.maxResults === 4 || next.maxResults === 5) &&
       hasNonEmptyAlias(['limit', 'max_results'])
     ) {
       delete next.maxResults;
@@ -321,7 +325,7 @@ export async function loadApifyActorInput(
         Object.prototype.hasOwnProperty.call(next, 'max_results');
       return {
         query: DEFAULT_SCHEMA_QUERY,
-        ...(!hasExplicitLimit ? { maxResults: 4 } : {}),
+        ...(!hasExplicitLimit ? { maxResults: 10 } : {}),
         ...next,
       };
     }

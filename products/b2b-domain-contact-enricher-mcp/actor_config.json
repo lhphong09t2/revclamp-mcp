@@ -5,7 +5,7 @@
     "eventName": "domain-contact-profile-enriched",
     "actorStartFeeUsdc": 0.001,
     "priceUsdc": 0.002,
-    "costCeilingUsdc": 0.00015,
+    "costCeilingUsdc": 0.0003,
     "platformFeeRate": 0.2,
     "minMarginMultiplier": 2.5
   },
@@ -24,7 +24,7 @@
   "manifest": {
     "name": "b2b-domain-contact-enricher-mcp",
     "title": "B2B Domain Contact, Email & DNS Enricher MCP | RevClamp ContactPulse",
-    "version": "1.0.12",
+    "version": "1.0.13",
     "websiteUrl": "https://revclamp.com",
     "description": "B2B Domain Contact, Email & DNS Enricher MCP. Deterministic company domain contact, RFC 9116 security.txt, Schema.org ContactPoint, and DNS-over-HTTPS MX/SPF/DMARC deliverability enricher. Independent B2B tool by RevClamp.",
     "categories": ["LEAD_GENERATION", "AI", "BUSINESS", "DEVELOPER_TOOLS"],
